@@ -7,8 +7,9 @@ namespace ChatVerse.Infrastructure.ExternalServices.AI;
 /// Single chat-completion surface that fans out across multiple free
 /// AI providers so we don't pin all load on one quota:
 ///
-///   1. Groq (Llama 3.1 8B)        — fastest, 14.4k req/day free
-///   2. Gemini 1.5 Flash (Google)  — fallback, 1.5k req/day free
+///   1. Groq (openai/gpt-oss-20b by default) — fastest, free tier
+///   2. Gemini Flash-Lite (Google)           — fallback, free tier
+///   (exact model names come from Groq__Model / Gemini__Model env vars)
 ///
 /// Try providers in order; on 429/5xx, transparently fall through to
 /// the next one. Caller doesn't know or care which served the reply.
@@ -24,21 +25,38 @@ public class AiChatProvider
     private readonly HttpClient _http;
     private readonly string _groqKey;
     private readonly string _geminiKey;
-    // Model names are now config-overridable so we can swap to a newer
-    // model (or a model still on the free tier) without a redeploy.
-    // Defaults track the current "recommended free-tier chat" model on
-    // each provider as of 2026-06; override via env vars:
-    //   Groq__Model = llama-3.3-70b-versatile (or whatever Groq publishes)
-    //   Gemini__Model = gemini-1.5-flash
+    // Model names are config-overridable so we can swap to a newer model
+    // without a redeploy. Providers retire models every few months
+    // (llama-3.3-70b-versatile and gemini-1.5-flash both died in 2026), so
+    // the DEFAULTS below are only a safety net — set the real names via env:
+    //   Groq__Model   = openai/gpt-oss-20b
+    //   Gemini__Model = gemini-3.5-flash-lite
+    // If every provider starts returning "" check the logs for
+    // "Groq <status>" / "Gemini <status>" — a 400/404 usually means the
+    // model name was retired.
     private readonly string _groqModel;
     private readonly string _geminiModel;
     private readonly ILogger<AiChatProvider> _logger;
 
     private const string GroqUrl = "https://api.groq.com/openai/v1/chat/completions";
-    private const string GroqDefaultModel = "llama-3.3-70b-versatile";
+    private const string GroqDefaultModel = "openai/gpt-oss-20b";
     // Gemini URL takes the model in the path; we build it dynamically
     // in TryGeminiAsync so the model env var actually has effect.
-    private const string GeminiDefaultModel = "gemini-1.5-flash";
+    private const string GeminiDefaultModel = "gemini-3.5-flash-lite";
+
+    // Reasoning ("thinking") models spend part of the output budget on
+    // hidden reasoning tokens. Our callers ask for short replies (200-400
+    // tokens), so without headroom the visible reply can come back empty
+    // or cut off. This is added on top of the caller's MaxTokens for
+    // reasoning-capable models (cap only — reply length is still steered
+    // by the prompts).
+    private const int ReasoningHeadroomTokens = 300;
+
+    // openai/gpt-oss-* are reasoning models on Groq and accept
+    // reasoning_effort. Other models would reject the field (400), so it
+    // is only sent for these.
+    private static bool IsGptOss(string model) =>
+        model.StartsWith("openai/gpt-oss", StringComparison.OrdinalIgnoreCase);
 
     public AiChatProvider(
         HttpClient http,
@@ -94,14 +112,19 @@ public class AiChatProvider
     {
         try
         {
-            var payload = new
+            var gptOss = IsGptOss(_groqModel);
+            var payload = new Dictionary<string, object>
             {
-                model = _groqModel,
-                messages = req.Messages.Select(m => new { role = m.Role, content = m.Content }),
-                temperature = req.Temperature,
-                max_tokens = req.MaxTokens,
-                stream = false,
+                ["model"] = _groqModel,
+                ["messages"] = req.Messages.Select(m => new { role = m.Role, content = m.Content }).ToList(),
+                ["temperature"] = req.Temperature,
+                // gpt-oss reasons before answering; leave room for that.
+                ["max_tokens"] = gptOss ? req.MaxTokens + ReasoningHeadroomTokens : req.MaxTokens,
+                ["stream"] = false,
             };
+            // Keep reasoning short so replies stay fast and cheap on the
+            // free tier (and the visible reply isn't starved of tokens).
+            if (gptOss) payload["reasoning_effort"] = "low";
 
             var http = new HttpRequestMessage(HttpMethod.Post, GroqUrl)
             {
@@ -169,6 +192,11 @@ public class AiChatProvider
             if (contents.Count == 0)
                 contents.Add(new { role = "user", parts = new[] { new { text = "(respond)" } } });
 
+            // Gemini 2.5+/3.x models can "think" before answering, and those
+            // tokens count against maxOutputTokens — add headroom so a short
+            // reply isn't truncated to nothing.
+            var geminiMaxTokens = req.MaxTokens + ReasoningHeadroomTokens;
+
             object payload;
             if (!string.IsNullOrWhiteSpace(systemText))
             {
@@ -179,7 +207,7 @@ public class AiChatProvider
                     generationConfig = new
                     {
                         temperature = req.Temperature,
-                        maxOutputTokens = req.MaxTokens,
+                        maxOutputTokens = geminiMaxTokens,
                     },
                 };
             }
@@ -191,7 +219,7 @@ public class AiChatProvider
                     generationConfig = new
                     {
                         temperature = req.Temperature,
-                        maxOutputTokens = req.MaxTokens,
+                        maxOutputTokens = geminiMaxTokens,
                     },
                 };
             }
