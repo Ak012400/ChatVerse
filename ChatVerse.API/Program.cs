@@ -129,7 +129,8 @@ try
     ConfigurationOptions redisConfig;
     if (redisConnStr.StartsWith("rediss://") || redisConnStr.StartsWith("redis://"))
     {
-        // Upstash URI format — parse manually
+        // URI format (Render Key Value internal: redis://red-xxx:6379,
+        // external / Upstash-style: rediss://user:pass@host:port) — parse manually
         var uri = new Uri(redisConnStr);
         var host = uri.Host;
         var port = uri.Port > 0 ? uri.Port : 6379;
@@ -155,9 +156,15 @@ try
         redisConfig.AbortOnConnectFail = false;
     }
 
-    // Register singleton multiplexer
-    builder.Services.AddSingleton<IConnectionMultiplexer>(
-        ConnectionMultiplexer.Connect(redisConfig));
+    // ONE multiplexer shared by RedisService, the game/hub code AND the
+    // SignalR backplane. Every hub type (we have ~18) gets its own
+    // RedisHubLifetimeManager, and the old ConnectionFactory opened a brand
+    // new multiplexer (2 sockets) per hub — ~38 sockets per instance. That
+    // blows past the 50-connection cap of Render's free Key Value during a
+    // zero-downtime deploy (old + new instance overlap). Sharing one
+    // multiplexer keeps it to a couple of sockets per instance.
+    var sharedRedis = ConnectionMultiplexer.Connect(redisConfig);
+    builder.Services.AddSingleton<IConnectionMultiplexer>(sharedRedis);
 
     // ── SignalR + Redis Backplane ──────────────────────────────────
     builder.Services.AddSignalR(options =>
@@ -175,11 +182,8 @@ try
     })
     .AddStackExchangeRedis(options =>
     {
-        options.ConnectionFactory = async writer =>
-        {
-            var conn = await ConnectionMultiplexer.ConnectAsync(redisConfig, writer);
-            return conn;
-        };
+        // Reuse the shared multiplexer instead of connecting once per hub.
+        options.ConnectionFactory = _ => Task.FromResult<IConnectionMultiplexer>(sharedRedis);
         options.Configuration.ChannelPrefix = RedisChannel.Literal("ChatVerse");
     });
 
