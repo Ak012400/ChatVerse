@@ -30,6 +30,7 @@ public class RandomGroupController : ControllerBase
     private readonly PostgresProcService _postgres;
     private readonly UserStateService _userState;
     private readonly ILogger<RandomGroupController> _logger;
+    private readonly ChatVerse.API.Moderation.ModerationPolicy _policy;
 
     // Tunables — keep small so each peer can self-moderate effectively.
     private const int MaxParticipants = 6;
@@ -41,13 +42,15 @@ public class RandomGroupController : ControllerBase
         RedisService redis,
         PostgresProcService postgres,
         UserStateService userState,
-        ILogger<RandomGroupController> logger)
+        ILogger<RandomGroupController> logger,
+        ChatVerse.API.Moderation.ModerationPolicy policy)
     {
         _liveKit = liveKit;
         _redis = redis;
         _postgres = postgres;
         _userState = userState;
         _logger = logger;
+        _policy = policy;
     }
 
     // ============================================================
@@ -65,8 +68,9 @@ public class RandomGroupController : ControllerBase
         // lobbies by virtue of an old JWT.
         var trustScore = await _userState.GetTrustScoreAsync(userGuid);
 
-        // Trust gate — same threshold as random 1-on-1
-        if (trustScore < TrustBands.RestrictedMax)
+        // Trust gate — switchable via ModerationPolicy
+        // (Moderation__RandomGroupVideo__TrustGate, on by default).
+        if (_policy.RandomGroupVideoTrustGate && trustScore < TrustBands.RestrictedMax)
             return StatusCode(403, ApiResponse.Fail(
                 "Trust score too low for group chat. Minimum required: 41"));
 

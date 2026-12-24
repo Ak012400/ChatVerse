@@ -70,11 +70,10 @@ public static class InfrastructureServiceExtensions
             c.Timeout = TimeSpan.FromSeconds(20);
         });
 
-        // ── Groq Moderation (free, replaces OpenAI) ──────────
-        services.AddHttpClient<OpenAIModerationService>(client =>
-        {
-            client.Timeout = TimeSpan.FromSeconds(10);
-        });
+        // ── AI text moderation — runs through AiChatProvider above
+        //    (Groq → Gemini fallback, configurable model names), so it no
+        //    longer owns an HttpClient of its own.
+        services.AddScoped<OpenAIModerationService>();
         services.AddScoped<ModerationOrchestrator>();
         // ── LiveKit Service ───────────────────────────────────────────
         services.AddSingleton<LiveKitService>();

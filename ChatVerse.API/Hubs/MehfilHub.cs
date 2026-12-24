@@ -41,17 +41,20 @@ public class MehfilHub : Hub
     private readonly TokenLedgerService _tokens;
     private readonly IHubContext<MehfilHub> _hubCtx;
     private readonly ILogger<MehfilHub> _logger;
+    private readonly ChatVerse.API.Moderation.EventChatModerator _chatModerator;
 
     public MehfilHub(
         MongoService mongo,
         TokenLedgerService tokens,
         IHubContext<MehfilHub> hubCtx,
-        ILogger<MehfilHub> logger)
+        ILogger<MehfilHub> logger,
+        ChatVerse.API.Moderation.EventChatModerator chatModerator)
     {
         _mongo = mongo;
         _tokens = tokens;
         _hubCtx = hubCtx;
         _logger = logger;
+        _chatModerator = chatModerator;
     }
 
     private static string RoomGroup(string roomId) => $"mehfil:{roomId}";
@@ -280,6 +283,11 @@ public class MehfilHub : Hub
             throw new HubException("Message can't be empty.");
         if (content.Length > MongoService.MehfilMessageMaxChars)
             throw new HubException($"Keep it under {MongoService.MehfilMessageMaxChars} chars.");
+
+        // Mehfil rooms are listed publicly in Discover → public surface
+        // in ModerationPolicy.
+        if (!await _chatModerator.AllowAsync(meId, content.Trim(), $"mehfil:{roomId}", isPrivate: false, Context.ConnectionAborted))
+            throw new HubException("Message removed by moderation.");
 
         var msg = new MehfilMessage
         {
