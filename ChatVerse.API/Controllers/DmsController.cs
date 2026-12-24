@@ -33,6 +33,7 @@ public class DmsController : ControllerBase
     private readonly ModerationOrchestrator _moderation;
     private readonly IHubContext<ChatHub> _hub;
     private readonly ILogger<DmsController> _logger;
+    private readonly ChatVerse.API.Moderation.ModerationPolicy _policy;
 
     public DmsController(
         MongoService mongo,
@@ -40,7 +41,8 @@ public class DmsController : ControllerBase
         RedisService redis,
         ModerationOrchestrator moderation,
         IHubContext<ChatHub> hub,
-        ILogger<DmsController> logger)
+        ILogger<DmsController> logger,
+        ChatVerse.API.Moderation.ModerationPolicy policy)
     {
         _mongo = mongo;
         _postgres = postgres;
@@ -48,6 +50,7 @@ public class DmsController : ControllerBase
         _moderation = moderation;
         _hub = hub;
         _logger = logger;
+        _policy = policy;
     }
 
     // ============================================================
@@ -213,6 +216,11 @@ public class DmsController : ControllerBase
             createdAt   = saved.CreatedAt.ToString("o"),
         };
         await _hub.Clients.Users(new[] { meId, otherUserId }).SendAsync("ReceiveDm", payload);
+
+        // DMs are private → ModerationPolicy "PrivateChat" surface (same
+        // rule as ChatHub.SendDm).
+        if (!_policy.ModerateChatText(isPrivate: true))
+            return Ok(ApiResponse<object>.Ok(payload, "Sent"));
 
         // Best-effort moderation in the background — mirrors ChatHub.SendMessage.
         _ = Task.Run(async () =>

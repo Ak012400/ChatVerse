@@ -317,6 +317,14 @@ public sealed class GameSessionRegistry
     //  Redis-backed meta + index
     // ───────────────────────────────────────────────────────────────
 
+    /// <summary>True unless the room exists and is private (unknown → public,
+    /// the safer default for moderation).</summary>
+    public async Task<bool> IsPublicRoomAsync(string slug)
+    {
+        var meta = await LoadMetaAsync(slug);
+        return meta?.IsPublic ?? true;
+    }
+
     private async Task<QuizRoomMeta?> LoadMetaAsync(string slug)
     {
         try

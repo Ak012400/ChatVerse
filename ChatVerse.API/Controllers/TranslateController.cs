@@ -43,6 +43,7 @@ public class TranslateController : ControllerBase
     // same tomorrow. Voice captions repeat phrases constantly ("haan",
     // "okay", "thank you") so this saves a huge chunk of Groq calls.
     private static readonly TimeSpan CacheTtl = TimeSpan.FromHours(24);
+    private const int MaxTranslationsPerHour = 600;
 
     public TranslateController(
         AiChatProvider ai,
@@ -82,6 +83,14 @@ public class TranslateController : ControllerBase
                 cached = true,
             }));
         }
+
+        // Cache miss → costs an AI call. Cap per user: the AI quota is
+        // shared with chat moderation, so unbounded translate spam could
+        // drain it and silently switch moderation off for everyone.
+        // ~10/min is plenty for live captions.
+        var rateKey = $"tx:rate:{JwtService.GetUserId(User)}";
+        if (await _redis.IncrementCounterAsync(rateKey, TimeSpan.FromHours(1)) > MaxTranslationsPerHour)
+            return StatusCode(429, ApiResponse.Fail("Translation limit reached for now. Try again later."));
 
         // Keep the prompt small and direct — translation models do better
         // with concrete instruction than verbose framing. Asking for ONLY

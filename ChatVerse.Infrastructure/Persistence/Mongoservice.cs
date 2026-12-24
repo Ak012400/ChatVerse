@@ -1665,6 +1665,37 @@ public partial class MongoService
         return await GhostDates.Find(filter).ToListAsync();
     }
 
+    /// <summary>Claims the one-time "chat ended" push for a date. True only
+    /// for the first caller.</summary>
+    public async Task<bool> TryMarkGhostDateChatEndedNotifiedAsync(string dateId)
+    {
+        var filter = Builders<GhostDate>.Filter.And(
+            Builders<GhostDate>.Filter.Eq(d => d.Id, dateId),
+            Builders<GhostDate>.Filter.Eq(d => d.ChatEndedNotifiedAt, (DateTime?)null));
+        var result = await GhostDates.UpdateOneAsync(filter,
+            Builders<GhostDate>.Update.Set(d => d.ChatEndedNotifiedAt, DateTime.UtcNow));
+        return result.ModifiedCount == 1;
+    }
+
+    /// <summary>True if these two users are still inside a re-pair cooldown
+    /// (a previous date between them ended in mutual_pass and its
+    /// NextEligibleMatchAt is in the future). The cooldown was being set
+    /// but pairing never looked at it.</summary>
+    public async Task<bool> IsGhostDateRepairBlockedAsync(string userA, string userB)
+    {
+        var now = DateTime.UtcNow;
+        var pair = Builders<GhostDate>.Filter.Or(
+            Builders<GhostDate>.Filter.And(
+                Builders<GhostDate>.Filter.Eq(d => d.UserAId, userA),
+                Builders<GhostDate>.Filter.Eq(d => d.UserBId, userB)),
+            Builders<GhostDate>.Filter.And(
+                Builders<GhostDate>.Filter.Eq(d => d.UserAId, userB),
+                Builders<GhostDate>.Filter.Eq(d => d.UserBId, userA)));
+        var filter = Builders<GhostDate>.Filter.And(pair,
+            Builders<GhostDate>.Filter.Gt(d => d.NextEligibleMatchAt, (DateTime?)now));
+        return await GhostDates.Find(filter).AnyAsync();
+    }
+
     /// <summary>Dates whose decision deadline has passed without
     /// outcome being set → service marks them expired.</summary>
     public async Task<List<GhostDate>> GetExpiredUndecidedDatesAsync()
@@ -2338,6 +2369,34 @@ public partial class MongoService
               && s.CurrentRoundEndsAt <= now).ToListAsync();
     }
 
+    /// <summary>Any show already formed for this event date (live or done).
+    /// The orchestrator's in-memory "already formed" flag is lost on every
+    /// restart/deploy, so formation checks this instead.</summary>
+    public async Task<PyaarShow?> GetPyaarShowByEventDateAsync(string eventDate) =>
+        await PyaarShows.Find(s => s.EventDate == eventDate).FirstOrDefaultAsync();
+
+    /// <summary>Atomically move a live show from <paramref name="fromRound"/>
+    /// to the next round. Returns false if another tick / instance already
+    /// moved it — so elimination and winners run exactly once even when
+    /// two app instances overlap during a deploy.</summary>
+    public async Task<bool> TryAdvancePyaarShowRoundAsync(
+        string showId, int fromRound, int toRound, string label, DateTime? endsAt, string status)
+    {
+        var filter = Builders<PyaarShow>.Filter.And(
+            Builders<PyaarShow>.Filter.Eq(s => s.Id, showId),
+            Builders<PyaarShow>.Filter.Eq(s => s.Status, "live"),
+            Builders<PyaarShow>.Filter.Eq(s => s.CurrentRound, fromRound));
+        var update = Builders<PyaarShow>.Update
+            .Set(s => s.CurrentRound, toRound)
+            .Set(s => s.CurrentRoundLabel, label)
+            .Set(s => s.CurrentRoundEndsAt, endsAt)
+            .Set(s => s.Status, status);
+        if (status == "completed")
+            update = update.Set(s => s.EndedAt, DateTime.UtcNow);
+        var result = await PyaarShows.UpdateOneAsync(filter, update);
+        return result.ModifiedCount == 1;
+    }
+
     public async Task UpdatePyaarShowRoundAsync(
         string showId, int round, string label, DateTime? endsAt, string status)
     {
@@ -2462,38 +2521,70 @@ public partial class MongoService
     /// couples retracts the previous vote (decrements VoteCount on the
     /// old couple, increments on the new). Voters who are themselves
     /// in a couple of this show are blocked at the hub layer.</summary>
+    // One vote row per (show, voter), enforced by a unique index created
+    // on first use. Without it, two concurrent Vote calls from the same
+    // user (double-click, script) both saw "no previous vote" and both
+    // inserted → the couple got +2.
+    private static int _pyaarVoteIndexEnsured;
+
+    private async Task EnsurePyaarVoteIndexAsync()
+    {
+        if (Interlocked.CompareExchange(ref _pyaarVoteIndexEnsured, 1, 0) != 0) return;
+        try
+        {
+            await PyaarVotes.Indexes.CreateOneAsync(new CreateIndexModel<PyaarVote>(
+                Builders<PyaarVote>.IndexKeys.Ascending(v => v.ShowId).Ascending(v => v.VoterUserId),
+                new CreateIndexOptions { Unique = true, Name = "uniq_show_voter" }));
+        }
+        catch (Exception)
+        {
+            // Existing duplicate rows (from before this fix) block the
+            // index; the atomic upsert below still prevents new doubles
+            // in the common case. Retry on next process start.
+        }
+    }
+
     public async Task<PyaarVote?> CastPyaarVoteAsync(string showId, string voterUserId, string coupleId)
     {
-        // Find caller's existing vote on this show, if any.
-        var prev = await PyaarVotes.Find(
-            v => v.ShowId == showId && v.VoterUserId == voterUserId
-        ).FirstOrDefaultAsync();
+        await EnsurePyaarVoteIndexAsync();
 
-        if (prev is not null && prev.CoupleId == coupleId)
-            return prev;  // no-op same vote
+        var filter = Builders<PyaarVote>.Filter.And(
+            Builders<PyaarVote>.Filter.Eq(v => v.ShowId, showId),
+            Builders<PyaarVote>.Filter.Eq(v => v.VoterUserId, voterUserId));
+        var update = Builders<PyaarVote>.Update
+            .Set(v => v.CoupleId, coupleId)
+            .Set(v => v.CreatedAt, DateTime.UtcNow)
+            .SetOnInsert(v => v.Weight, 1);
 
-        if (prev is not null)
+        PyaarVote? before;
+        try
         {
-            // Decrement old couple, delete old vote row.
-            await PyaarCouples.UpdateOneAsync(
-                Builders<PyaarCouple>.Filter.Eq(c => c.Id, prev.CoupleId),
-                Builders<PyaarCouple>.Update.Inc(c => c.VoteCount, -1));
-            await PyaarVotes.DeleteOneAsync(v => v.Id == prev.Id);
+            // Atomic: returns the row as it was BEFORE (null = first vote).
+            before = await PyaarVotes.FindOneAndUpdateAsync(filter, update,
+                new FindOneAndUpdateOptions<PyaarVote> { IsUpsert = true, ReturnDocument = ReturnDocument.Before });
+        }
+        catch (MongoCommandException ex) when (ex.Code == 11000)
+        {
+            // Lost an insert race to a concurrent request from the same
+            // voter — the row now exists, so this second attempt updates it.
+            before = await PyaarVotes.FindOneAndUpdateAsync(filter, update,
+                new FindOneAndUpdateOptions<PyaarVote> { IsUpsert = true, ReturnDocument = ReturnDocument.Before });
         }
 
-        var fresh = new PyaarVote
+        if (before is not null && before.CoupleId == coupleId)
+            return before; // same vote again — no count change
+
+        if (before is not null)
         {
-            ShowId       = showId,
-            CoupleId     = coupleId,
-            VoterUserId  = voterUserId,
-            Weight       = 1,
-            CreatedAt    = DateTime.UtcNow,
-        };
-        await PyaarVotes.InsertOneAsync(fresh);
+            await PyaarCouples.UpdateOneAsync(
+                Builders<PyaarCouple>.Filter.Eq(c => c.Id, before.CoupleId),
+                Builders<PyaarCouple>.Update.Inc(c => c.VoteCount, -1));
+        }
         await PyaarCouples.UpdateOneAsync(
             Builders<PyaarCouple>.Filter.Eq(c => c.Id, coupleId),
             Builders<PyaarCouple>.Update.Inc(c => c.VoteCount, 1));
-        return fresh;
+
+        return await PyaarVotes.Find(filter).FirstOrDefaultAsync();
     }
 
     public async Task<PyaarVote?> GetMyPyaarVoteAsync(string showId, string voterUserId) =>

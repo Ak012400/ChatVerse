@@ -83,9 +83,15 @@ public sealed class GhostDateService : BackgroundService
         var mongo    = scope.ServiceProvider.GetRequiredService<MongoService>();
         var postgres = scope.ServiceProvider.GetRequiredService<PostgresProcService>();
 
-        // 1) PAIRING at Thursday 9pm IST.
+        // 1) PAIRING at Thursday 9pm IST — with catch-up.
+        //    It used to run only during the 21:xx hour, so a Render free
+        //    instance that was asleep (or restarting for a deploy) in that
+        //    hour skipped the whole week. Pending registrations for today
+        //    are now paired any time from 21:00 until 23:00 IST; pairing is
+        //    idempotent through the registration status, so re-running
+        //    after a restart only picks up whoever is still pending.
         if (ist.DayOfWeek == DayOfWeek.Thursday
-            && ist.Hour == 21
+            && ist.Hour >= 21 && ist.Hour < 23
             && _lastPairedDate != ist.Date.ToString("yyyy-MM-dd"))
         {
             var eventDate = ist.Date.ToString("yyyy-MM-dd");
@@ -94,16 +100,15 @@ public sealed class GhostDateService : BackgroundService
             _lastPairedDate = eventDate;
         }
 
-        // 2) END CHAT — fire GhostDateEnded for every date that just
-        //   crossed its ExpiresAt and hasn't been notified. We treat
-        //   "ExpiresAt within the last minute" as the firing window.
+        // 2) END CHAT — push GhostDateEnded exactly once per date whose
+        //    chat window is over. The old "ExpiresAt within the last 60 s"
+        //    window skipped the push whenever a tick ran late or the
+        //    instance had been asleep, leaving both users stuck in chat.
         var awaiting = await mongo.GetDatesAwaitingDecisionAsync();
         foreach (var d in awaiting)
         {
-            if ((nowUtc - d.ExpiresAt).TotalSeconds is >= 0 and <= 60)
-            {
+            if (d.ChatEndedNotifiedAt is null && await mongo.TryMarkGhostDateChatEndedNotifiedAsync(d.Id!))
                 await PushEndedAsync(d, ct);
-            }
         }
 
         // 3) EXPIRE force-resolve.
@@ -159,12 +164,19 @@ public sealed class GhostDateService : BackgroundService
         MongoService mongo, PostgresProcService postgres,
         string eventDate, DateTime scheduledFor, CancellationToken ct)
     {
-        var pool = await mongo.GetPendingRegistrationsAsync(eventDate);
-        if (pool.Count == 0)
+        var rawPool = await mongo.GetPendingRegistrationsAsync(eventDate);
+        if (rawPool.Count == 0)
         {
             _logger.LogInformation("GhostDate pairing on {Date}: empty pool", eventDate);
             return;
         }
+
+        // One entry per user — a double-click on Register can create two
+        // pending rows, and the shuffle could then pair someone with
+        // themselves.
+        var pool = rawPool.GroupBy(r => r.UserId).Select(g => g.First()).ToList();
+        foreach (var dup in rawPool.Except(pool))
+            await mongo.MarkRegistrationNoMatchAsync(dup.Id!);
 
         // Fisher-Yates shuffle for unbiased pairing.
         var rng = new Random();
@@ -174,14 +186,45 @@ public sealed class GhostDateService : BackgroundService
             (pool[i], pool[j]) = (pool[j], pool[i]);
         }
 
-        var expiresAt        = scheduledFor.AddMinutes(MongoService.GhostDateChatMinutes);
+        // The 30-min chat starts when we actually pair. Timing it from the
+        // scheduled 9pm meant a late (catch-up) pairing got a shortened —
+        // or already-over — chat window.
+        var startAt          = DateTime.UtcNow > scheduledFor ? DateTime.UtcNow : scheduledFor;
+        var expiresAt        = startAt.AddMinutes(MongoService.GhostDateChatMinutes);
         var decisionDeadline = expiresAt.AddMinutes(MongoService.GhostDateDecisionMinutes);
 
-        int paired = 0;
-        for (int i = 0; i + 1 < pool.Count; i += 2)
+        // Greedy pairing that skips forbidden pairs: people who blocked
+        // each other (an anonymous 30-min date with someone you blocked is
+        // exactly what blocking should prevent) and pairs still inside the
+        // 60-day re-pair cooldown after a mutual pass.
+        var pairs = new List<(GhostDateRegistration A, GhostDateRegistration B)>();
+        var remaining = new List<GhostDateRegistration>(pool);
+        while (remaining.Count >= 2)
         {
-            var a = pool[i];
-            var b = pool[i + 1];
+            var first = remaining[0];
+            remaining.RemoveAt(0);
+            var partnerIdx = -1;
+            for (var j = 0; j < remaining.Count; j++)
+            {
+                var other = remaining[j];
+                if (await mongo.IsBlockedAsync(first.UserId, other.UserId)) continue;
+                if (await mongo.IsBlockedAsync(other.UserId, first.UserId)) continue;
+                if (await mongo.IsGhostDateRepairBlockedAsync(first.UserId, other.UserId)) continue;
+                partnerIdx = j;
+                break;
+            }
+            if (partnerIdx < 0)
+            {
+                await mongo.MarkRegistrationNoMatchAsync(first.Id!);
+                continue;
+            }
+            pairs.Add((first, remaining[partnerIdx]));
+            remaining.RemoveAt(partnerIdx);
+        }
+
+        int paired = 0;
+        foreach (var (a, b) in pairs)
+        {
 
             string? aName = null, bName = null;
             try
@@ -203,7 +246,7 @@ public sealed class GhostDateService : BackgroundService
                 UserAUsername     = aName ?? "Voyager",
                 UserBUsername     = bName ?? "Voyager",
                 EventDate         = eventDate,
-                ScheduledFor      = scheduledFor,
+                ScheduledFor      = startAt,
                 ExpiresAt         = expiresAt,
                 DecisionDeadline  = decisionDeadline,
             };
@@ -232,10 +275,9 @@ public sealed class GhostDateService : BackgroundService
             paired++;
         }
 
-        // Odd one out (if pool is odd) — mark no_match.
-        if (pool.Count % 2 == 1)
+        // Anyone left unpaired (odd pool) — mark no_match.
+        foreach (var orphan in remaining)
         {
-            var orphan = pool[^1];
             await mongo.MarkRegistrationNoMatchAsync(orphan.Id!);
             _logger.LogInformation(
                 "GhostDate pairing on {Date}: {User} got no match (odd pool)",

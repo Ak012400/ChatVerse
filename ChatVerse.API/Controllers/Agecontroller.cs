@@ -1,7 +1,9 @@
 ﻿using ChatVerse.API.Extensions;
 using Microsoft.EntityFrameworkCore;
+using ChatVerse.API.Services.Age;
 using ChatVerse.Infrastructure.ExternalServices.Cloudinary;
 using ChatVerse.Infrastructure.Persistence.PostgreSQL;
+using ChatVerse.Infrastructure.Persistence.Redis;
 using ChatVerse.Infrastructure.Services.UserState;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
@@ -17,19 +19,26 @@ public class AgeController : ControllerBase
     private readonly PostgresProcService _postgres;
     private readonly CloudinaryService _cloudinary;
     private readonly UserStateService _userState;
+    private readonly RedisService _redis;
     private readonly ILogger<AgeController> _logger;
 
     public AgeController(
         PostgresProcService postgres,
         CloudinaryService cloudinary,
         UserStateService userState,
+        RedisService redis,
         ILogger<AgeController> logger)
     {
         _postgres = postgres;
         _cloudinary = cloudinary;
         _userState = userState;
+        _redis = redis;
         _logger = logger;
     }
+
+    private static string QuizSessionKey(string sessionRef) => $"agequiz:session:{sessionRef}";
+    // Whole quiz takes ≤ 15 × 10 s; leave slack for slow networks.
+    private static readonly TimeSpan QuizSessionTtl = TimeSpan.FromMinutes(10);
 
     // ============================================================
     //  GET /api/age/status
@@ -105,25 +114,102 @@ public class AgeController : ControllerBase
     }
 
     // ============================================================
+    //  POST /api/age/ai-quiz/start
+    //  Gate 3 — start a maturity quiz. The server picks the questions,
+    //  shuffles options and keeps the answer key; the client only gets
+    //  question text + options.
+    // ============================================================
+    [HttpPost("ai-quiz/start")]
+    public async Task<IActionResult> StartAiQuiz()
+    {
+        var userId = JwtService.GetUserId(User).ToString();
+        var bank = MaturityQuizBank.Questions;
+
+        var picked = Enumerable.Range(0, bank.Length)
+            .OrderBy(_ => Random.Shared.Next())
+            .Take(MaturityQuizBank.QuestionsPerSession)
+            .ToList();
+        var items = picked.Select(bankIndex =>
+        {
+            var q = bank[bankIndex];
+            var order = Enumerable.Range(0, q.Options.Length).OrderBy(_ => Random.Shared.Next()).ToArray();
+            return new MaturityQuizItem(bankIndex, order, Array.IndexOf(order, q.Correct));
+        }).ToList();
+
+        var sessionRef = Guid.NewGuid().ToString("N");
+        var session = new MaturityQuizSession(userId, DateTimeOffset.UtcNow.ToUnixTimeSeconds(), items);
+        await _redis.SetStringAsync(QuizSessionKey(sessionRef), JsonSerializer.Serialize(session), QuizSessionTtl);
+
+        return Ok(ApiResponse<object>.Ok(new
+        {
+            sessionRef,
+            secondsPerQuestion = MaturityQuizBank.SecondsPerQuestion,
+            passPercent = MaturityQuizBank.PassPercent,
+            questions = items.Select(i =>
+            {
+                var q = bank[i.BankIndex];
+                return new
+                {
+                    question = q.Question,
+                    options = i.OptionOrder.Select(o => q.Options[o]).ToArray(),
+                    category = q.Category,
+                };
+            }).ToList(),
+        }));
+    }
+
+    // ============================================================
     //  POST /api/age/ai-quiz/submit
-    //  Gate 3 — Submit AI maturity quiz result
-    //  Frontend sends OpenAI quiz session result to be saved
+    //  Gate 3 — grade a quiz session SERVER-SIDE.
+    //  The client sends only its picks; it used to send its own
+    //  finalScore (and the answer key was in the JS bundle), so
+    //  {"finalScore":100} passed the age gate.
     // ============================================================
     [HttpPost("ai-quiz/submit")]
     public async Task<IActionResult> SubmitAiQuizResult([FromBody] AiQuizSubmitRequest req)
     {
         var userId = JwtService.GetUserId(User);
 
-        if (req.FinalScore < 0 || req.FinalScore > 100)
-            return BadRequest(ApiResponse.Fail("Invalid score range"));
+        if (string.IsNullOrWhiteSpace(req.SessionRef))
+            return BadRequest(ApiResponse.Fail("Quiz session missing. Please start the quiz again."));
 
-        var questionsJson = JsonSerializer.Serialize(req.Questions ?? new List<object>());
+        var key = QuizSessionKey(req.SessionRef);
+        var raw = await _redis.GetStringAsync(key);
+        if (raw is null)
+            return BadRequest(ApiResponse.Fail("Quiz session expired. Please start the quiz again."));
+        var session = JsonSerializer.Deserialize<MaturityQuizSession>(raw);
+        if (session is null || session.UserId != userId.ToString())
+            return BadRequest(ApiResponse.Fail("Quiz session not found. Please start the quiz again."));
+
+        // Single use — a session can't be graded twice.
+        await _redis.DeleteKeyAsync(key);
+
+        var answers = req.Answers ?? new List<int?>();
+        var correctCount = 0;
+        var graded = new List<object>(session.Items.Count);
+        for (var i = 0; i < session.Items.Count; i++)
+        {
+            var item = session.Items[i];
+            int? submitted = i < answers.Count ? answers[i] : null;
+            var isCorrect = submitted == item.Correct;
+            if (isCorrect) correctCount++;
+            graded.Add(new
+            {
+                category = MaturityQuizBank.Questions[item.BankIndex].Category,
+                bankIndex = item.BankIndex,
+                submitted,
+                correct = item.Correct,
+            });
+        }
+
+        var finalScore = (short)Math.Round(correctCount * 100.0 / session.Items.Count);
+        var questionsJson = JsonSerializer.Serialize(graded);
 
         var (passed, attemptsUsed, error) = await _postgres.SaveAiMaturityResultAsync(
             userId,
             req.SessionRef,
             questionsJson,
-            (short)req.FinalScore
+            finalScore
         );
 
         if (error == "MAX_ATTEMPTS_REACHED")
@@ -141,7 +227,7 @@ public class AgeController : ControllerBase
             attemptsRemaining = 3 - attemptsUsed,
             message = passed
                 ? "AI assessment passed! Proceed to tenure or document verification."
-                : $"Score: {req.FinalScore}/100. Minimum required: 70. Attempts remaining: {3 - attemptsUsed}"
+                : $"Score: {finalScore}/100. Minimum required: {MaturityQuizBank.PassPercent}. Attempts remaining: {3 - attemptsUsed}"
         }));
     }
 
@@ -276,10 +362,11 @@ public record AgeDeclareRequest(
     [System.ComponentModel.DataAnnotations.Required] string Dob
 );
 
+/// <summary>The user's pick (index into the options as SHOWN) per question,
+/// null for unanswered / timed out. No score — the server grades.</summary>
 public record AiQuizSubmitRequest(
-    [System.ComponentModel.DataAnnotations.Required] int FinalScore,
-    string? SessionRef,
-    List<object>? Questions
+    [System.ComponentModel.DataAnnotations.Required] string SessionRef,
+    List<int?>? Answers
 );
 
 public record DocUploadRequest(

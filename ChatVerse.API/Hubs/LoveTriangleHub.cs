@@ -249,6 +249,11 @@ public class LoveTriangleHub : Hub
 
     public async Task<object> Vote(string triangleId, string pairKey)
     {
+        // Guest accounts are free and unlimited, so guest votes could be
+        // scripted to rig the outcome.
+        if (JwtService.GetIsGuest(Context.User!))
+            throw new HubException("Sign up to vote.");
+
         var meId = JwtService.GetUserId(Context.User!).ToString();
         var updated = await _mongo.VoteOnLoveTriangleAsync(triangleId, meId, pairKey);
         if (updated is null) throw new HubException("Triangle not found.");

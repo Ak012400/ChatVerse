@@ -78,14 +78,25 @@ public sealed class PyaarLiveOrchestrator : BackgroundService
         var mongo    = scope.ServiceProvider.GetRequiredService<MongoService>();
         var postgres = scope.ServiceProvider.GetRequiredService<PostgresProcService>();
 
-        // A) Saturday 8pm IST formation.
-        if (ist.DayOfWeek == DayOfWeek.Saturday
-            && ist.Hour == 20
-            && _lastFormedEvent != ist.Date.ToString("yyyy-MM-dd"))
+        // A) Saturday 8pm IST formation — with catch-up.
+        //    Previously this fired only during the 20:xx hour and relied on
+        //    an in-memory "already formed" flag:
+        //      • Render's free tier sleeps when idle and restarts on every
+        //        deploy, so if the service wasn't awake in that exact hour
+        //        the week's show never formed;
+        //      • after a restart inside the hour the flag was empty and
+        //        late registrants could form a SECOND show.
+        //    Now: any time on Saturday from 20:00 until 23:00 IST, form if no
+        //    show exists yet for today's event date (checked in the DB).
+        if (ist.DayOfWeek == DayOfWeek.Saturday && ist.Hour >= 20 && ist.Hour < 23)
         {
             var eventDate = ist.Date.ToString("yyyy-MM-dd");
-            var scheduledFor = ist.Date.AddHours(20).AddHours(-5).AddMinutes(-30);
-            await FormShowAsync(mongo, postgres, eventDate, scheduledFor, ct);
+            if (_lastFormedEvent != eventDate
+                && await mongo.GetPyaarShowByEventDateAsync(eventDate) is null)
+            {
+                var scheduledFor = ist.Date.AddHours(20).AddHours(-5).AddMinutes(-30);
+                await FormShowAsync(mongo, postgres, eventDate, scheduledFor, ct);
+            }
             _lastFormedEvent = eventDate;
         }
 
@@ -125,7 +136,13 @@ public sealed class PyaarLiveOrchestrator : BackgroundService
         MongoService mongo, PostgresProcService postgres,
         string eventDate, DateTime scheduledFor, CancellationToken ct)
     {
-        var pool = await mongo.GetPendingPyaarRegistrationsAsync(eventDate);
+        var rawPool = await mongo.GetPendingPyaarRegistrationsAsync(eventDate);
+        // One entry per user: a double-click on Register could create two
+        // pending rows (the check-then-insert isn't atomic) and the
+        // shuffle could then pair a user with THEMSELVES.
+        var pool = rawPool.GroupBy(r => r.UserId).Select(g => g.First()).ToList();
+        foreach (var dup in rawPool.Except(pool))
+            await mongo.UpdatePyaarRegistrationStatusAsync(dup.Id!, "no_match", null, null);
         if (pool.Count < 2)
         {
             _logger.LogInformation("PYAAR LIVE formation on {Date}: pool too small ({N})", eventDate, pool.Count);
@@ -144,16 +161,22 @@ public sealed class PyaarLiveOrchestrator : BackgroundService
         var participants = pool.Take(Math.Min(pool.Count - pool.Count % 2, maxParticipants)).ToList();
         var coupleCount  = participants.Count / 2;
 
+        // Rounds are timed from when the show ACTUALLY starts. Using the
+        // scheduled 8pm made a late (catch-up) formation start with round 1
+        // already expired, so rounds raced past one tick at a time.
+        var startedAt = DateTime.UtcNow > scheduledFor ? DateTime.UtcNow : scheduledFor;
+
         // Create the show first.
         var show = new PyaarShow
         {
             Region        = "IST",
             EventDate     = eventDate,
             ScheduledFor  = scheduledFor,
+            StartedAt     = startedAt,
             Status        = "live",
             CurrentRound  = 1,
             CurrentRoundLabel = "Icebreaker",
-            CurrentRoundEndsAt = scheduledFor.AddMinutes(Round1Minutes),
+            CurrentRoundEndsAt = startedAt.AddMinutes(Round1Minutes),
             PrizePool     = 0,
             // Auto-orchestrated shows belong to the system. v2 user-MC
             // role would replace this with a username at formation time.
@@ -228,32 +251,37 @@ public sealed class PyaarLiveOrchestrator : BackgroundService
 
     private async Task AdvanceShowAsync(MongoService mongo, PyaarShow show, CancellationToken ct)
     {
+        // Each transition is CLAIMED atomically first (current round must
+        // still match). Two overlapping app instances (zero-downtime
+        // deploy) used to both advance the same show — running the
+        // elimination twice and skipping a round.
         switch (show.CurrentRound)
         {
             case 1:
                 // → Round 2 (Free chat, 45 min)
                 var r2EndsAt = DateTime.UtcNow.AddMinutes(Round2Minutes);
-                await mongo.UpdatePyaarShowRoundAsync(show.Id!, 2, "Free chat", r2EndsAt, "live");
+                if (!await mongo.TryAdvancePyaarShowRoundAsync(show.Id!, 1, 2, "Free chat", r2EndsAt, "live")) return;
                 await PushRoundAdvancedAsync(show.Id!, 2, "Free chat", r2EndsAt, ct);
                 break;
 
             case 2:
-                // Mid-show elimination then → Round 3.
-                await EliminateBottomAsync(mongo, show, ct);
+                // → Round 3, with the mid-show elimination.
                 var r3EndsAt = DateTime.UtcNow.AddMinutes(Round3Minutes);
-                await mongo.UpdatePyaarShowRoundAsync(show.Id!, 3, "Deeper questions", r3EndsAt, "live");
+                if (!await mongo.TryAdvancePyaarShowRoundAsync(show.Id!, 2, 3, "Deeper questions", r3EndsAt, "live")) return;
+                await EliminateBottomAsync(mongo, show, ct);
                 await PushRoundAdvancedAsync(show.Id!, 3, "Deeper questions", r3EndsAt, ct);
                 break;
 
             case 3:
                 // → Round 4 (Final pitch, 15 min)
                 var r4EndsAt = DateTime.UtcNow.AddMinutes(Round4Minutes);
-                await mongo.UpdatePyaarShowRoundAsync(show.Id!, 4, "Final pitch", r4EndsAt, "live");
+                if (!await mongo.TryAdvancePyaarShowRoundAsync(show.Id!, 3, 4, "Final pitch", r4EndsAt, "live")) return;
                 await PushRoundAdvancedAsync(show.Id!, 4, "Final pitch", r4EndsAt, ct);
                 break;
 
             case 4:
                 // → Completion + winners
+                if (!await mongo.TryAdvancePyaarShowRoundAsync(show.Id!, 4, 5, "Wrapped", null, "completed")) return;
                 await CompleteShowAsync(mongo, show, ct);
                 break;
         }
@@ -268,12 +296,17 @@ public sealed class PyaarLiveOrchestrator : BackgroundService
             .OrderBy(c => c.VoteCount)
             .ThenByDescending(c => c.CoupleNumber)
             .ToList();
-        var kicked = ranked.Take(MongoService.PyaarEliminationCount).Select(c => c.Id!).ToList();
+        // Never eliminate so many that the finale can't crown its winners:
+        // a small show (say 3 couples) used to lose ALL its couples here
+        // and ended with no winners at all.
+        var kickCount = Math.Max(0, Math.Min(MongoService.PyaarEliminationCount, ranked.Count - MongoService.PyaarWinnerCount));
+        var kicked = ranked.Take(kickCount).Select(c => c.Id!).ToList();
         if (kicked.Count > 0)
         {
             await mongo.EliminatePyaarCouplesAsync(kicked, 2);
             await mongo.SetPyaarShowEliminationAsync(show.Id!, kicked);
         }
+        if (kicked.Count == 0) return; // tiny show — nobody to eliminate
         await _hub.Clients.All.SendAsync("EliminationAnnounced", new
         {
             showId             = show.Id,
@@ -293,7 +326,7 @@ public sealed class PyaarLiveOrchestrator : BackgroundService
             .ToList();
         await mongo.SetPyaarShowWinnersAsync(show.Id!, contenders.Select(c => c.Id!).ToList());
         await mongo.SetPyaarCoupleRanksAsync(contenders.Select((c, i) => (c.Id!, i + 1)));
-        await mongo.UpdatePyaarShowRoundAsync(show.Id!, 5, "Wrapped", null, "completed");
+        // (status → "completed" was already claimed in AdvanceShowAsync)
 
         await _hub.Clients.All.SendAsync("ShowEnded", new
         {
