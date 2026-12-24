@@ -535,44 +535,7 @@ public sealed class ChessSession : IGameSession
             if (isSeatedPlayer && _state.Status != GameStatus.Ended)
             {
                 // Grace path — keep seat, start countdown.
-                p.IsOnline = false;
-                p.LeftAtUtc = DateTime.UtcNow;
-                // Cancel any prior grace token (shouldn't happen, but
-                // defensive) before creating a new one.
-                try { p.GraceCts?.Cancel(); p.GraceCts?.Dispose(); } catch { }
-                p.GraceCts = new CancellationTokenSource();
-                var graceToken = p.GraceCts.Token;
-                var leftUserId = userId;
-                var seatColor = userId == _state.WhitePlayerId ? ChessColor.White : ChessColor.Black;
-
-                await PersistStateUnsafeAsync();
-                _pendingEvents.Enqueue(new PlayerDisconnectedEvent(
-                    leftUserId, p.Username, seatColor, GraceSeconds));
-
-                // Fire-and-forget grace timer. Per user's async/cancellable
-                // rule: caller doesn't await, exception swallowed, and the
-                // CTS lets either side cancel cleanly.
-                _ = Task.Run(async () =>
-                {
-                    try
-                    {
-                        await Task.Delay(TimeSpan.FromSeconds(GraceSeconds), graceToken);
-                        // Grace elapsed without a return.
-                        await OnGraceExpiredAsync(leftUserId, CancellationToken.None);
-                    }
-                    catch (OperationCanceledException)
-                    {
-                        // Player returned — JoinAsync cancelled us. Nothing
-                        // to do; the resume path already broadcast the
-                        // "back" event.
-                    }
-                    catch (Exception ex)
-                    {
-                        _logger.LogWarning(ex,
-                            "Grace task for {UserId} in {Slug} crashed.", leftUserId, Slug);
-                    }
-                });
-
+                await StartGraceUnsafeAsync(p);
                 return; // do NOT remove participant, do NOT free seat
             }
 
@@ -594,6 +557,104 @@ public sealed class ChessSession : IGameSession
 
             await PersistStateUnsafeAsync();
             _pendingEvents.Enqueue(new ParticipantLeftEvent(userId));
+        }
+        finally { _lock.Release(); }
+    }
+
+    /// <summary>
+    /// Mark a seated player offline and start the 60 s grace timer: the
+    /// seat is kept, the room sees a countdown, and a return inside the
+    /// window cancels it. Caller must hold _lock.
+    /// </summary>
+    private async Task StartGraceUnsafeAsync(ParticipantState p)
+    {
+        p.IsOnline = false;
+        p.LeftAtUtc = DateTime.UtcNow;
+        // Cancel any prior grace token (shouldn't happen, but
+        // defensive) before creating a new one.
+        try { p.GraceCts?.Cancel(); p.GraceCts?.Dispose(); } catch { }
+        p.GraceCts = new CancellationTokenSource();
+        var graceToken = p.GraceCts.Token;
+        var leftUserId = p.UserId;
+        var seatColor = p.UserId == _state.WhitePlayerId ? ChessColor.White : ChessColor.Black;
+
+        await PersistStateUnsafeAsync();
+        _pendingEvents.Enqueue(new PlayerDisconnectedEvent(
+            leftUserId, p.Username, seatColor, GraceSeconds));
+
+        // Fire-and-forget grace timer. Per user's async/cancellable
+        // rule: caller doesn't await, exception swallowed, and the
+        // CTS lets either side cancel cleanly.
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await Task.Delay(TimeSpan.FromSeconds(GraceSeconds), graceToken);
+                // Grace elapsed without a return.
+                await OnGraceExpiredAsync(leftUserId, CancellationToken.None);
+            }
+            catch (OperationCanceledException)
+            {
+                // Player returned — JoinAsync / MarkConnectionRestoredAsync
+                // cancelled us; the resume path broadcast the "back" event.
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex,
+                    "Grace task for {UserId} in {Slug} crashed.", leftUserId, Slug);
+            }
+        });
+    }
+
+    /// <summary>
+    /// The player's last live connection to this room dropped (tab closed,
+    /// network gone, or they navigated elsewhere in the app — the game hub
+    /// only lives on the game page). Mid-game this starts the same 60 s
+    /// grace as an explicit leave. Before, nothing happened: the opponent
+    /// waited on a move that never came until the 5-minute idle close.
+    /// Lobby / ended games are left alone.
+    /// </summary>
+    public async Task MarkConnectionLostAsync(string userId, CancellationToken ct)
+    {
+        await EnsureInitialisedAsync(ct);
+        await _lock.WaitAsync(ct);
+        try
+        {
+            var p = _state.Participants.FirstOrDefault(x => x.UserId == userId);
+            if (p is null || !p.IsOnline) return;
+            var isSeatedPlayer = p.Role == GameRole.Player &&
+                (userId == _state.WhitePlayerId || userId == _state.BlackPlayerId);
+            if (!isSeatedPlayer || _state.Status != GameStatus.Playing) return;
+            await StartGraceUnsafeAsync(p);
+        }
+        finally { _lock.Release(); }
+    }
+
+    /// <summary>
+    /// A connection for this user (re)attached to the room — e.g. SignalR's
+    /// automatic reconnect, which doesn't go through the REST join. Cancels
+    /// a running grace timer exactly like JoinAsync's returning-user path.
+    /// </summary>
+    public async Task MarkConnectionRestoredAsync(string userId, CancellationToken ct)
+    {
+        await EnsureInitialisedAsync(ct);
+        await _lock.WaitAsync(ct);
+        try
+        {
+            var p = _state.Participants.FirstOrDefault(x => x.UserId == userId);
+            if (p is null || p.IsOnline) return;
+            var wasInGrace = p.GraceCts is not null;
+            p.IsOnline = true;
+            p.LeftAtUtc = null;
+            if (p.GraceCts is not null)
+            {
+                try { p.GraceCts.Cancel(); p.GraceCts.Dispose(); }
+                catch { /* already disposed — fine */ }
+                p.GraceCts = null;
+            }
+            await PersistStateUnsafeAsync();
+            if (wasInGrace)
+                _pendingEvents.Enqueue(new PlayerReturnedEvent(p.UserId, p.Username));
         }
         finally { _lock.Release(); }
     }
