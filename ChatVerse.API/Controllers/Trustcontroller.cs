@@ -12,13 +12,23 @@ namespace ChatVerse.API.Controllers;
 public class TrustController : ControllerBase
 {
     private readonly PostgresProcService _postgres;
+    private readonly ChatVerse.Infrastructure.Persistence.Redis.RedisService _redis;
     private readonly ILogger<TrustController> _logger;
+
+    // Report spam guards. Without them one account (or a pile of free
+    // guest accounts) could file thousands of reports against a target,
+    // flooding the admin queue and anything that keys off report counts.
+    private const int MaxReportsPerHour = 10;
+    private static readonly TimeSpan SameTargetCooldown = TimeSpan.FromHours(24);
+    private const int MaxDescriptionChars = 1000;
 
     public TrustController(
         PostgresProcService postgres,
+        ChatVerse.Infrastructure.Persistence.Redis.RedisService redis,
         ILogger<TrustController> logger)
     {
         _postgres = postgres;
+        _redis = redis;
         _logger = logger;
     }
 
@@ -104,12 +114,27 @@ public class TrustController : ControllerBase
         if (!validReasons.Contains(req.Reason.ToLower()))
             return BadRequest(ApiResponse.Fail($"Invalid reason. Allowed: {string.Join(", ", validReasons)}"));
 
+        // One report per reporter → target per day.
+        var pairKey = $"report:pair:{reporterId}:{reportedId}";
+        if (await _redis.KeyExistsAsync(pairKey))
+            return StatusCode(429, ApiResponse.Fail("You already reported this user recently. Our team will review it."));
+        // And a per-reporter hourly cap.
+        var rateKey = $"report:rate:{reporterId}";
+        if (await _redis.IncrementCounterAsync(rateKey, TimeSpan.FromHours(1)) > MaxReportsPerHour)
+            return StatusCode(429, ApiResponse.Fail("Too many reports. Please try again later."));
+
+        var description = req.Description is { Length: > MaxDescriptionChars }
+            ? req.Description[..MaxDescriptionChars]
+            : req.Description;
+
         var (reportId, error) = await _postgres.FileReportAsync(
             reporterId,
             reportedId,
             req.Reason.ToLower(),
-            req.Description
+            description
         );
+        if (error == null)
+            await _redis.SetStringAsync(pairKey, "1", SameTargetCooldown);
 
         if (error != null)
         {

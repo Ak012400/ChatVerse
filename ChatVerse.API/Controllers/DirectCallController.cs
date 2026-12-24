@@ -71,6 +71,13 @@ public class DirectCallController : ControllerBase
             !req.RoomName.StartsWith("dc-", StringComparison.Ordinal))
             return BadRequest(ApiResponse.Fail("Invalid roomName"));
 
+        // Only the two people of an ACCEPTED invite get a token (set in
+        // ChatHub.AcceptCall). Anyone else — or a fake room handed to a
+        // blocked caller — is refused.
+        var allowed = await _redis.GetStringAsync($"directcall:room:{req.RoomName}");
+        if (allowed is null || !allowed.Split(',').Contains(userId))
+            return StatusCode(403, ApiResponse.Fail("This call isn't available."));
+
         // Idempotent create — LiveKitService returns false on duplicate
         // but the token still works, so we don't fail the request.
         await _liveKit.CreateRoomAsync(

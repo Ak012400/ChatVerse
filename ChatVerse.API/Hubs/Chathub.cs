@@ -1242,6 +1242,12 @@ public class ChatHub : Hub
         // Burn the invite — single use.
         await _redis.DeleteKeyAsync($"directcall:invite:{inviteId}");
 
+        // Remember who may join this 1-on-1 room. /api/direct-call/token
+        // used to mint a token for ANY "dc-…" name, so anyone who learned
+        // a room name could walk into a private call (and a blocked
+        // caller's fake ringing room was joinable too).
+        await _redis.SetStringAsync($"directcall:room:{roomName}", $"{callerId},{targetId}", TimeSpan.FromHours(8));
+
         // Notify both sides with the shared room name. Each side
         // fetches its own LiveKit token via /api/direct-call/token.
         await Clients.User(callerId).SendAsync("CallAccepted", new { inviteId, roomName });

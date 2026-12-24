@@ -45,17 +45,20 @@ public class GameHub : Hub
     private readonly GameTickerService _ticker;
     private readonly RedisService _redis;
     private readonly ILogger<GameHub> _logger;
+    private readonly ChatVerse.API.Moderation.EventChatModerator _chatModerator;
 
     public GameHub(
         GameSessionRegistry registry,
         GameTickerService ticker,
         RedisService redis,
-        ILogger<GameHub> logger)
+        ILogger<GameHub> logger,
+        ChatVerse.API.Moderation.EventChatModerator chatModerator)
     {
         _registry = registry;
         _ticker = ticker;
         _redis = redis;
         _logger = logger;
+        _chatModerator = chatModerator;
     }
 
     /// <summary>
@@ -752,6 +755,16 @@ public class GameHub : Hub
         // snapshot, but session caches it in memory already.
         var snapshot = await session.GetSnapshotAsync(userId, Context.ConnectionAborted);
         var role = snapshot.ViewerRole ?? GameRole.Spectator;
+
+        // Public game rooms → moderated; private (link-only) rooms → not,
+        // per ModerationPolicy. Sessions clamp chat to 280 chars anyway.
+        var isPublic = await _registry.IsPublicRoomAsync(slug);
+        var checkText = text.Length > 280 ? text[..280] : text;
+        if (!await _chatModerator.AllowAsync(userId, checkText, $"game:{slug}", isPrivate: !isPublic, Context.ConnectionAborted))
+        {
+            await Clients.Caller.SendAsync("Error", new { message = "Message removed by moderation." });
+            return;
+        }
 
         var msg = await session.AppendChatAsync(
             userId, username, role, text, Context.ConnectionAborted);

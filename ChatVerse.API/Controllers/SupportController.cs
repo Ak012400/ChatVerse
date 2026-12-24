@@ -33,17 +33,27 @@ public class SupportController : ControllerBase
     private readonly BrevoEmailService _email;
     private readonly ChatVerseDbContext _db;
     private readonly ILogger<SupportController> _logger;
+    private readonly ChatVerse.Infrastructure.Persistence.Redis.RedisService _redis;
+
+    // Abuse caps. The AI quota is SHARED with chat moderation, translation
+    // and AI hosts — one user spamming the assistant could drain it and
+    // silently switch moderation off for everyone. Tickets send an email
+    // to the team inbox, so they're capped too.
+    private const int MaxAsksPerHour = 30;
+    private const int MaxTicketsPerHour = 3;
 
     public SupportController(
         AiChatProvider ai,
         BrevoEmailService email,
         ChatVerseDbContext db,
-        ILogger<SupportController> logger)
+        ILogger<SupportController> logger,
+        ChatVerse.Infrastructure.Persistence.Redis.RedisService redis)
     {
         _ai = ai;
         _email = email;
         _db = db;
         _logger = logger;
+        _redis = redis;
     }
 
     // ============================================================
@@ -129,6 +139,10 @@ ChatVerse questions; for other topics try a general assistant.""
         if (req.Messages.Any(m => string.IsNullOrWhiteSpace(m.Content) || m.Content.Length > 2000))
             return BadRequest(ApiResponse.Fail("Each message must be 1-2000 chars."));
 
+        var askKey = $"support:ask:{JwtService.GetUserId(User)}";
+        if (await _redis.IncrementCounterAsync(askKey, TimeSpan.FromHours(1)) > MaxAsksPerHour)
+            return StatusCode(429, ApiResponse.Fail("You've asked a lot in the last hour — please try again later, or create a ticket."));
+
         // Prepend system prompt; reject anything that tries to override it.
         var msgs = new List<AiChatProvider.ChatMessage>
         {
@@ -184,6 +198,9 @@ ChatVerse questions; for other topics try a general assistant.""
             return BadRequest(ApiResponse.Fail("Body must be 10-8000 chars."));
 
         var meId = JwtService.GetUserId(User);
+
+        if (await _redis.IncrementCounterAsync($"support:ticket:{meId}", TimeSpan.FromHours(1)) > MaxTicketsPerHour)
+            return StatusCode(429, ApiResponse.Fail("Too many tickets in the last hour. We'll get back to you on the ones already sent."));
 
         // Direct SQL — ChatVerseDbContext intentionally has no DbSet<T>
         // mappings, so we go through the underlying Npgsql connection

@@ -72,6 +72,12 @@ public class GhostDateHub : Hub
 
     public async Task<object> Register()
     {
+        // The reveal/re-pair mechanic needs a stable identity; guests
+        // expire in 24h and are free to mass-create. The page is
+        // registered-only — enforce it here too.
+        if (JwtService.GetIsGuest(Context.User!))
+            throw new HubException("Sign up to join Ghost Date.");
+
         var meId = JwtService.GetUserId(Context.User!).ToString();
         var target = NextThursdayNinePmIst(DateTime.UtcNow);
         var reg = await _mongo.RegisterForGhostDateAsync(meId, EventDateOf(target));
@@ -206,7 +212,13 @@ public class GhostDateHub : Hub
     {
         return new
         {
-            nextEventAt   = nextEventIst,           // when the next pairing fires
+            // When the next pairing fires, as a real UTC instant.
+            // NextThursdayNinePmIst returns the IST wall-clock time, but its
+            // DateTime is marked UTC (it's derived from UtcNow), so it was
+            // serialised as "…T21:00:00Z" — 9pm UTC = 2:30am IST Friday —
+            // and every countdown ran 5.5 hours late. The frontend type
+            // already documents this field as "Thu 9pm IST in UTC".
+            nextEventAt   = DateTime.SpecifyKind(nextEventIst.AddHours(-5).AddMinutes(-30), DateTimeKind.Utc),
             status        = reg?.Status ?? "not_registered",
             registeredAt  = reg?.RegisteredAt,
             pairedDateId  = reg?.PairedDateId,

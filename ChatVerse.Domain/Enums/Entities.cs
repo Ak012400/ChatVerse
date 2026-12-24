@@ -1308,6 +1308,11 @@ public class GhostDate
     /// crossed paths once before but missed the moment.</summary>
     public DateTime? NextEligibleMatchAt { get; set; }
 
+    /// <summary>When GhostDateEnded ("chat over, decide now") was pushed.
+    /// Lets the service push it exactly once even if a tick was missed
+    /// (the old "ExpiresAt within the last 60 s" window could skip it).</summary>
+    public DateTime? ChatEndedNotifiedAt { get; set; }
+
     public DateTime CreatedAt { get; set; }
 }
 

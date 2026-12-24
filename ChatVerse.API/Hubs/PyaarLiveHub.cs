@@ -85,6 +85,15 @@ public class PyaarLiveHub : Hub
 
     private static string ShowGroup(string showId) => $"pyaar-live:{showId}";
 
+    // The frontend keeps this hub connected app-wide, usually from long
+    // before Saturday 8pm. OnConnectedAsync only joins the show group if a
+    // show is ALREADY live, so everyone connected before formation missed
+    // every group event of the show (spectator messages, reactions,
+    // spectator counts, video state) until they refreshed. Every show-
+    // facing call now (re)joins the group — AddToGroupAsync is idempotent.
+    private Task EnsureInShowGroupAsync(PyaarShow active) =>
+        Groups.AddToGroupAsync(Context.ConnectionId, ShowGroup(active.Id!));
+
     // ─── Connection lifecycle ──────────────────────────────────
 
     public override async Task OnConnectedAsync()
@@ -137,6 +146,11 @@ public class PyaarLiveHub : Hub
 
     public async Task<object> Register()
     {
+        // Couples need a stable identity (guests expire in 24h and are
+        // free to mass-create). The page is registered-only; enforce it here.
+        if (JwtService.GetIsGuest(Context.User!))
+            throw new HubException("Sign up to join PYAAR LIVE.");
+
         var meId = JwtService.GetUserId(Context.User!).ToString();
         var target = NextSaturdayEightPmIst(DateTime.UtcNow);
         var reg = await _mongo.RegisterForPyaarLiveAsync(meId, EventDateOf(target));
@@ -165,6 +179,7 @@ public class PyaarLiveHub : Hub
         object? myCoupleDto = null;
         if (active is not null)
         {
+            await EnsureInShowGroupAsync(active);
             activeShowDto = await BuildShowDtoAsync(active, meId);
             var couple = await _mongo.GetMyCoupleAsync(active.Id!, meId);
             if (couple is not null)
@@ -185,6 +200,7 @@ public class PyaarLiveHub : Hub
         var meId = JwtService.GetUserId(Context.User!).ToString();
         var active = await _mongo.GetActivePyaarShowAsync();
         if (active is null) throw new HubException("No live show right now.");
+        await EnsureInShowGroupAsync(active);
         return await BuildShowDtoAsync(active, meId);
     }
 
@@ -249,6 +265,7 @@ public class PyaarLiveHub : Hub
         var meId = JwtService.GetUserId(Context.User!).ToString();
         var active = await _mongo.GetActivePyaarShowAsync()
             ?? throw new HubException("No live show right now.");
+        await EnsureInShowGroupAsync(active);
         var couples = await _mongo.GetCouplesForShowAsync(active.Id!);
         var recent  = await _mongo.GetPyaarShowRecentMessagesAsync(active.Id!, perCoupleLimit: 6);
 
@@ -279,6 +296,11 @@ public class PyaarLiveHub : Hub
 
     public async Task<object> Vote(string coupleId)
     {
+        // Guest accounts are free and unlimited (POST /api/auth/guest), so
+        // letting them vote let anyone script-rig the winners.
+        if (JwtService.GetIsGuest(Context.User!))
+            throw new HubException("Sign up to vote.");
+
         var meId = JwtService.GetUserId(Context.User!).ToString();
         var active = await _mongo.GetActivePyaarShowAsync()
             ?? throw new HubException("No live show right now.");
@@ -440,6 +462,7 @@ public class PyaarLiveHub : Hub
         if (couple.ShowId != active.Id)
             throw new HubException("That couple isn't in the live show.");
 
+        await EnsureInShowGroupAsync(active);
         await Groups.AddToGroupAsync(Context.ConnectionId, CoupleGroup(coupleId));
         var nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
         var added = await Db.SortedSetAddAsync(CoupleSpectatorsKey(coupleId), meId, nowMs);
