@@ -67,6 +67,28 @@ public class GameHub : Hub
     /// </summary>
     public static string RoomGroup(string slug) => $"game:room:{slug}";
 
+    // Live connections per (room, user), so a disconnect only counts as
+    // "player gone" when it was that user's LAST connection to the room
+    // (a second tab, or a reconnect that landed before the old socket's
+    // disconnect was noticed, must not start the grace timer).
+    // In-memory is enough: a connection lives on exactly one instance and
+    // the app runs a single instance.
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<
+        string, System.Collections.Concurrent.ConcurrentDictionary<string, byte>> RoomUserConnections = new();
+    private static string RoomUserKey(string slug, string userId) => $"{slug}|{userId}";
+
+    /// <summary>Removes this connection; true if the user has no other
+    /// connection left in the room.</summary>
+    private static bool DetachConnection(string slug, string userId, string connectionId)
+    {
+        var key = RoomUserKey(slug, userId);
+        if (!RoomUserConnections.TryGetValue(key, out var conns)) return true;
+        conns.TryRemove(connectionId, out _);
+        if (!conns.IsEmpty) return false;
+        RoomUserConnections.TryRemove(key, out _);
+        return true;
+    }
+
     // ───────────────────────────────────────────────────────────────
     //  Connection lifecycle
     // ───────────────────────────────────────────────────────────────
@@ -97,7 +119,26 @@ public class GameHub : Hub
             await Groups.RemoveFromGroupAsync(Context.ConnectionId, RoomGroup(slug));
             // We do NOT call session.LeaveAsync here — a refresh /
             // reconnect should NOT make the user lose their slot.
-            // Explicit LeaveRoom is the only path that frees a slot.
+            // Chess mid-game: if this was the player's last connection,
+            // start the 60 s grace (seat kept; a return cancels it) so the
+            // opponent isn't left waiting on a move that never comes.
+            var userId = JwtService.GetUserId(Context.User!).ToString();
+            if (DetachConnection(slug, userId, Context.ConnectionId))
+            {
+                try
+                {
+                    var session = await _registry.GetOrLoadAsync(slug, CancellationToken.None);
+                    if (session is ChessSession chess)
+                    {
+                        await chess.MarkConnectionLostAsync(userId, CancellationToken.None);
+                        await FlushSessionEventsAsync(session, CancellationToken.None);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogWarning(ex, "GameHub: grace-on-disconnect failed for {UserId} in {Slug}", userId, slug);
+                }
+            }
         }
         await base.OnDisconnectedAsync(exception);
     }
@@ -122,6 +163,13 @@ public class GameHub : Hub
         await Groups.AddToGroupAsync(Context.ConnectionId, RoomGroup(slug));
         await _redis.SetStringAsync(
             $"conn:game:{Context.ConnectionId}", slug, TimeSpan.FromHours(2));
+        RoomUserConnections.GetOrAdd(RoomUserKey(slug, userId), _ => new())
+            .TryAdd(Context.ConnectionId, 0);
+
+        // Back inside a chess grace window via automatic reconnect (no REST
+        // join on that path) → keep the seat, tell the room.
+        if (session is ChessSession chess)
+            await chess.MarkConnectionRestoredAsync(userId, Context.ConnectionAborted);
 
         var snapshot = await session.GetSnapshotAsync(userId, Context.ConnectionAborted);
         await Clients.Caller.SendAsync("RoomSnapshot", snapshot);
@@ -800,6 +848,7 @@ public class GameHub : Hub
         await session.LeaveAsync(userId, Context.ConnectionAborted);
         await Groups.RemoveFromGroupAsync(Context.ConnectionId, RoomGroup(slug));
         await _redis.DeleteKeyAsync($"conn:game:{Context.ConnectionId}");
+        DetachConnection(slug, userId, Context.ConnectionId);
 
         await FlushSessionEventsAsync(session, Context.ConnectionAborted);
 
