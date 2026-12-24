@@ -182,6 +182,10 @@ public class DmsController : ControllerBase
         if (meId == otherUserId)
             return BadRequest(ApiResponse.Fail("You can't DM yourself"));
 
+        // Same block rule as ChatHub.SendDm (either direction).
+        if (await _mongo.IsBlockedAsync(otherUserId, meId) || await _mongo.IsBlockedAsync(meId, otherUserId))
+            return StatusCode(403, ApiResponse.Fail("You can't message this user."));
+
         var convId = MongoService.ConversationIdFor(meId, otherUserId);
         var dm = new DmMessage
         {

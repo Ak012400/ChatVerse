@@ -260,8 +260,13 @@ public class PostgresProcService
         await using var cmd = new NpgsqlCommand(
             @"SELECT id, username, password_hash, trust_score, is_email_verified, age_verified, status::text
               FROM user_auth.users
-              WHERE email = @p_email AND is_guest = false
+              WHERE LOWER(email) = LOWER(@p_email) AND is_guest = false
               LIMIT 1", conn);
+        // Case-insensitive like CheckRegistrationAvailabilityAsync. With a
+        // plain `email = @p_email`, someone who signed up as Arun@Gmail.com
+        // couldn't log in / reset as arun@gmail.com, and Google sign-in
+        // (Google sends the lowercase address) hit EMAIL_TAKEN instead of
+        // finding their existing account.
         cmd.Parameters.AddWithValue("p_email", email);
 
         await using var reader = await cmd.ExecuteReaderAsync();

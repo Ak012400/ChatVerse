@@ -116,6 +116,35 @@ try
                     context.Token = accessToken;
                 }
                 return Task.CompletedTask;
+            },
+
+            // Token revocation ("sign out everywhere"). After a password
+            // reset, AuthController stores a per-user "revoked before"
+            // second in Redis; any token issued earlier is rejected here.
+            // Fails OPEN if Redis is unreachable — revocation is a hardening
+            // layer on top of signature/lifetime validation, and the free
+            // Redis can restart at any time.
+            OnTokenValidated = async context =>
+            {
+                var userId = context.Principal?.FindFirst(ChatVerse.Domain.Constants.JwtClaims.UserId)?.Value;
+                if (string.IsNullOrEmpty(userId)) return;
+                try
+                {
+                    var redis = context.HttpContext.RequestServices
+                        .GetRequiredService<ChatVerse.Infrastructure.Persistence.Redis.RedisService>();
+                    var revokedBefore = await redis.GetTokensRevokedBeforeAsync(userId);
+                    if (revokedBefore is null) return;
+                    var issuedAt = new DateTimeOffset(
+                        DateTime.SpecifyKind(context.SecurityToken.ValidFrom, DateTimeKind.Utc)).ToUnixTimeSeconds();
+                    if (issuedAt < revokedBefore.Value)
+                        context.Fail("Token has been revoked.");
+                }
+                catch (Exception ex)
+                {
+                    context.HttpContext.RequestServices.GetRequiredService<ILoggerFactory>()
+                        .CreateLogger("JwtRevocation")
+                        .LogWarning(ex, "Token revocation check skipped");
+                }
             }
         };
     });

@@ -56,6 +56,42 @@ public class MehfilHub : Hub
 
     private static string RoomGroup(string roomId) => $"mehfil:{roomId}";
 
+    // Rooms each live connection has joined. Attendance used to be closed
+    // only by an explicit LeaveRoom, so a closed tab / refresh / crash
+    // left a "ghost" attendee counted in CurrentAudienceCount forever —
+    // popular rooms filled up with ghosts and real users got "Audience
+    // cap reached". OnDisconnectedAsync now closes those attendances.
+    // In-memory is enough: a connection lives on exactly one instance.
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<
+        string, System.Collections.Concurrent.ConcurrentDictionary<string, byte>> ConnectionRooms = new();
+
+    public override async Task OnDisconnectedAsync(Exception? exception)
+    {
+        if (ConnectionRooms.TryRemove(Context.ConnectionId, out var rooms) && !rooms.IsEmpty)
+        {
+            var meId = JwtService.GetUserId(Context.User!).ToString();
+            foreach (var roomId in rooms.Keys)
+            {
+                try
+                {
+                    if (!await _mongo.LeaveMehfilRoomAsync(roomId, meId)) continue;
+                    var fresh = await _mongo.GetMehfilRoomByIdAsync(roomId);
+                    if (fresh is null) continue;
+                    await _hubCtx.Clients.Group(RoomGroup(roomId)).SendAsync("RoomAudience", new
+                    {
+                        roomId,
+                        currentAudienceCount = fresh.CurrentAudienceCount,
+                    });
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogWarning(ex, "Mehfil auto-leave on disconnect failed for room {RoomId}", roomId);
+                }
+            }
+        }
+        await base.OnDisconnectedAsync(exception);
+    }
+
     // ─── Discovery + reads ─────────────────────────────────────
 
     public async Task<object> Discover(string filter, string? template = null)
@@ -203,6 +239,7 @@ public class MehfilHub : Hub
 
         await _mongo.JoinMehfilRoomAsync(roomId, meId, meName);
         await Groups.AddToGroupAsync(Context.ConnectionId, RoomGroup(roomId));
+        ConnectionRooms.GetOrAdd(Context.ConnectionId, _ => new()).TryAdd(roomId, 0);
 
         var fresh = await _mongo.GetMehfilRoomByIdAsync(roomId);
         await _hubCtx.Clients.Group(RoomGroup(roomId)).SendAsync("RoomAudience", new
@@ -218,6 +255,7 @@ public class MehfilHub : Hub
         var meId = JwtService.GetUserId(Context.User!).ToString();
         await _mongo.LeaveMehfilRoomAsync(roomId, meId);
         await Groups.RemoveFromGroupAsync(Context.ConnectionId, RoomGroup(roomId));
+        if (ConnectionRooms.TryGetValue(Context.ConnectionId, out var joined)) joined.TryRemove(roomId, out _);
         var fresh = await _mongo.GetMehfilRoomByIdAsync(roomId);
         if (fresh is not null)
         {
