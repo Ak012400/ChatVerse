@@ -151,7 +151,10 @@ public class OpenMicHub : Hub
         var (room, isMc) = await AuthorizeAsync(roomId, ct);
         RequireMc(isMc);
 
-        if (!AllowedPrivacy.Contains(privacy ?? ""))
+        // Normalise once (null-safe, case-insensitive) and use the same value
+        // for the check and the stored config.
+        var normalizedPrivacy = (privacy ?? "").Trim().ToLowerInvariant();
+        if (!AllowedPrivacy.Contains(normalizedPrivacy))
             throw new HubException("Privacy must be public or private.");
         if (!AllowedSlotDurations.Contains(slotDurationSeconds))
             throw new HubException("Slot duration must be 60, 180 or 300 seconds.");
@@ -163,7 +166,7 @@ public class OpenMicHub : Hub
             McUserId  = room.HostUserId,
             CreatedAt = DateTime.UtcNow,
         };
-        cfg.Privacy = privacy.ToLowerInvariant();
+        cfg.Privacy = normalizedPrivacy;
         cfg.SlotDurationSeconds = slotDurationSeconds;
         if (cfg.Privacy == "private" && string.IsNullOrEmpty(cfg.InviteCode))
         {
