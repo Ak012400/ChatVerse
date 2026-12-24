@@ -60,6 +60,13 @@ try
     // Program.cs
     builder.Services.Configure<VideoSettings>(builder.Configuration.GetSection("VideoSettings"));
 
+    // ── Moderation policy (per-surface on/off switches) ───────────
+    //  See Moderation/ModerationPolicy.cs for the env-var names.
+    builder.Services.Configure<ChatVerse.API.Moderation.ModerationPolicyOptions>(
+        builder.Configuration.GetSection("Moderation"));
+    builder.Services.AddSingleton<ChatVerse.API.Moderation.ModerationPolicy>();
+    builder.Services.AddScoped<ChatVerse.API.Moderation.EventChatModerator>();
+
     // ── JwtService ────────────────────────────────────────────────
     builder.Services.AddSingleton<JwtService>();
 

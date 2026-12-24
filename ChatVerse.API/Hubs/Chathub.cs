@@ -28,6 +28,7 @@ public class ChatHub : Hub
     private readonly SpotifyOEmbedService _spotifyOEmbed;
     private readonly ILogger<ChatHub> _logger;
     private readonly IServiceScopeFactory _scopeFactory;
+    private readonly ChatVerse.API.Moderation.ModerationPolicy _policy;
 
     public ChatHub(
         MongoService mongo,
@@ -37,7 +38,8 @@ public class ChatHub : Hub
         UserStateService userState,
         SpotifyOEmbedService spotifyOEmbed,
         ILogger<ChatHub> logger,
-        IServiceScopeFactory scopeFactory)
+        IServiceScopeFactory scopeFactory,
+        ChatVerse.API.Moderation.ModerationPolicy policy)
     {
         _mongo = mongo;
         _redis = redis;
@@ -47,6 +49,7 @@ public class ChatHub : Hub
         _spotifyOEmbed = spotifyOEmbed;
         _logger = logger;
         _scopeFactory = scopeFactory;
+        _policy = policy;
     }
 
     // ============================================================
@@ -307,6 +310,12 @@ public class ChatHub : Hub
             spotifyEmbed.ThumbnailUrl = thumb;
         }
 
+        // Moderation policy: public rooms are moderated, private
+        // (invite-only) rooms are not — see Moderation/ModerationPolicy.cs.
+        // Unknown room → treat as public (the safer default).
+        var roomForPolicy = await _mongo.GetRoomBySlugAsync(roomSlug);
+        var moderate = _policy.ModerateChatText(isPrivate: roomForPolicy?.IsPrivate == true);
+
         var message = new Message
         {
             RoomId = roomSlug,
@@ -317,7 +326,9 @@ public class ChatHub : Hub
             Type = type,
             MediaUrl = mediaUrl,
             ReplyTo = replyToId,
-            Moderation = new MessageModeration { Status = "pending" },
+            // Not moderated → final status right away (nothing would ever
+            // flip a "pending" row to clean).
+            Moderation = new MessageModeration { Status = moderate ? "pending" : "clean" },
             Spotify = spotifyEmbed,
             CreatedAt = DateTime.UtcNow
         };
@@ -337,6 +348,12 @@ public class ChatHub : Hub
         var roomClients = Clients.Group(roomSlug);
         var userIdParsed = Guid.Parse(userId);
         var messageId = saved.Id!;
+
+        if (!moderate)
+        {
+            _logger.LogInformation("Message sent by {Username} in {Room} (private room — not moderated)", username, roomSlug);
+            return;
+        }
 
         _ = Task.Run(async () =>
         {
@@ -516,6 +533,10 @@ public class ChatHub : Hub
         // and outgoing messages).
         await Clients.Users(new[] { senderId, recipientId }).SendAsync("ReceiveDm", payload);
 
+        // DMs are private conversations → "PrivateChat" surface in
+        // ModerationPolicy (off by default; Moderation__PrivateChat__AiText).
+        if (!_policy.ModerateChatText(isPrivate: true)) return;
+
         _ = Task.Run(async () =>
         {
             try
@@ -578,11 +599,11 @@ public class ChatHub : Hub
         var currentUserId = Context.UserIdentifier;
         if (string.IsNullOrEmpty(currentUserId)) return;
 
-        // Same trust gate as random GROUP calls (RandomGroupController):
-        // accounts pushed below the "restricted" band — e.g. after NSFW
-        // strikes — must not keep matching strangers on 1-on-1 video.
-        // Read fresh (not from the JWT) so a recent penalty applies now.
-        if (Guid.TryParse(currentUserId, out var currentGuid))
+        // Optional trust gate (same rule as random GROUP calls): accounts
+        // below the "restricted" band can't match strangers. Switched by
+        // ModerationPolicy — Moderation__RandomVideo__TrustGate — and OFF
+        // by default for now (product decision, Dec 2026).
+        if (_policy.RandomVideoTrustGate && Guid.TryParse(currentUserId, out var currentGuid))
         {
             var trustScore = await _userState.GetTrustScoreAsync(currentGuid);
             if (trustScore < TrustBands.RestrictedMax)

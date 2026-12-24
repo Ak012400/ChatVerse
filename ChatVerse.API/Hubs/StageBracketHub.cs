@@ -27,15 +27,32 @@ public class StageBracketHub : Hub
     private readonly LiveKitService _liveKit;
     private readonly IHubContext<StageBracketHub> _hubCtx;
     private readonly ILogger<StageBracketHub> _logger;
+    private readonly ChatVerse.API.Moderation.EventChatModerator _chatModerator;
 
     public StageBracketHub(
         MongoService mongo, LiveKitService liveKit,
-        IHubContext<StageBracketHub> hubCtx, ILogger<StageBracketHub> logger)
+        IHubContext<StageBracketHub> hubCtx, ILogger<StageBracketHub> logger,
+        ChatVerse.API.Moderation.EventChatModerator chatModerator)
     {
         _mongo = mongo;
         _liveKit = liveKit;
         _hubCtx = hubCtx;
         _logger = logger;
+        _chatModerator = chatModerator;
+    }
+
+    // Private rooms whose invite code this CONNECTION already passed.
+    // AuthorizeAsync is called by every hub method, but only Join sends the
+    // invite code — so in a private room the audience could join and then
+    // got "Invite code required." on chat, seat requests, mic tokens and
+    // everything else. Verified once per connection now.
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<
+        string, System.Collections.Concurrent.ConcurrentDictionary<string, byte>> VerifiedPrivateRooms = new();
+
+    public override async Task OnDisconnectedAsync(Exception? exception)
+    {
+        VerifiedPrivateRooms.TryRemove(Context.ConnectionId, out _);
+        await base.OnDisconnectedAsync(exception);
     }
 
     // ── Server-side allowlists ──────────────────────────────
@@ -84,9 +101,15 @@ public class StageBracketHub : Hub
         if (cfg is not null && string.Equals(cfg.Privacy, "private", StringComparison.OrdinalIgnoreCase))
         {
             var isHostCheck = string.Equals(room.HostUserId, meId, StringComparison.OrdinalIgnoreCase);
-            if (!isHostCheck && (string.IsNullOrWhiteSpace(inviteCode) ||
-                                 !string.Equals(inviteCode.Trim(), cfg.InviteCode, StringComparison.OrdinalIgnoreCase)))
-                throw new HubException("Invite code required.");
+            var alreadyVerified = VerifiedPrivateRooms.TryGetValue(Context.ConnectionId, out var verified)
+                                  && verified.ContainsKey(roomId);
+            if (!isHostCheck && !alreadyVerified)
+            {
+                if (string.IsNullOrWhiteSpace(inviteCode) ||
+                    !string.Equals(inviteCode.Trim(), cfg.InviteCode, StringComparison.OrdinalIgnoreCase))
+                    throw new HubException("Invite code required.");
+                VerifiedPrivateRooms.GetOrAdd(Context.ConnectionId, _ => new()).TryAdd(roomId, 0);
+            }
         }
 
         return (room, string.Equals(room.HostUserId, meId, StringComparison.OrdinalIgnoreCase));
@@ -620,6 +643,14 @@ public class StageBracketHub : Hub
 
         var meId = JwtService.GetUserId(Context.User!).ToString();
         var username = JwtService.GetUsername(Context.User!);
+
+        // Public rooms → moderated; private (invite-only) rooms → not,
+        // per ModerationPolicy.
+        var chatCfg = await _mongo.GetStageBracketConfigAsync(roomId, ct);
+        var isPrivateRoom = chatCfg is not null && string.Equals(chatCfg.Privacy, "private", StringComparison.OrdinalIgnoreCase);
+        if (!await _chatModerator.AllowAsync(meId, trimmed, $"stage:{roomId}", isPrivateRoom, ct))
+            throw new HubException("Message removed by moderation.");
+
         var round = await _mongo.GetActiveStageBracketRoundAsync(roomId, ct);
         var seated = round is not null && await _mongo.IsUserSeatedStageBracketAsync(round.Id!, meId, ct);
 

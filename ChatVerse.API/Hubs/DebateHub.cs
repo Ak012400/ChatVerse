@@ -80,14 +80,18 @@ public class DebateHub : Hub
     private static readonly HashSet<string> AllowedPreferred = new(StringComparer.OrdinalIgnoreCase) { "pro", "con", "either" };
     private static readonly HashSet<string> AllowedGenders = new(StringComparer.OrdinalIgnoreCase) { "male", "female", "other", "" };
 
+    private readonly ChatVerse.API.Moderation.EventChatModerator _chatModerator;
+
     public DebateHub(
         MongoService mongo,
         IHubContext<DebateHub> hubCtx,
-        ILogger<DebateHub> logger)
+        ILogger<DebateHub> logger,
+        ChatVerse.API.Moderation.EventChatModerator chatModerator)
     {
         _mongo = mongo;
         _hubCtx = hubCtx;
         _logger = logger;
+        _chatModerator = chatModerator;
     }
 
     private static string RoomGroup(string roomId) => $"debate:{roomId}";
@@ -513,6 +517,11 @@ public class DebateHub : Hub
 
         var meId = JwtService.GetUserId(Context.User!).ToString();
         var username = JwtService.GetUsername(Context.User!);
+
+        // Debate rooms (legacy) have no private mode → public surface in
+        // ModerationPolicy.
+        if (!await _chatModerator.AllowAsync(meId, trimmed, $"debate:{roomId}", isPrivate: false, ct))
+            throw new HubException("Message removed by moderation.");
 
         var active = await _mongo.GetActiveDebateRoundAsync(roomId, ct);
         var seated = active is not null && await _mongo.IsUserSeatedAsync(active.Id!, meId, ct);

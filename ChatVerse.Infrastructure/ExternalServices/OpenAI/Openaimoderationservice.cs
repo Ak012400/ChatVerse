@@ -1,23 +1,22 @@
-﻿using System.Text;
-using System.Text.Json;
+﻿using System.Text.Json;
+using ChatVerse.Infrastructure.ExternalServices.AI;
 
 namespace ChatVerse.Infrastructure.ExternalServices.OpenAI;
 
 /// <summary>
-/// Groq-powered moderation service (free tier — 14,400 req/day)
-/// Uses Llama-3 model to classify chat messages.
-/// Drop-in replacement for OpenAI moderation — same ModerationResult output.
+/// AI text moderation — classifies a chat message as clean / flagged /
+/// blocked. Same ModerationResult output as the old OpenAI version.
+///
+/// Goes through <see cref="AiChatProvider"/> (Groq → Gemini fallback,
+/// model names from Groq__Model / Gemini__Model). It used to call Groq
+/// directly with a hard-coded "llama-3.1-8b-instant", which Groq retired
+/// on 16 Aug 2026 — every call then failed and the error path returned
+/// "clean", so ALL chat moderation had silently stopped.
 /// </summary>
 public class OpenAIModerationService
 {
-    private readonly HttpClient _http;
-    private readonly string _apiKey;
+    private readonly AiChatProvider _ai;
     private readonly ILogger<OpenAIModerationService> _logger;
-
-    private const string MODEL = "llama-3.1-8b-instant";
-    private const string GROQ_URL = "https://api.groq.com/openai/v1/chat/completions";
-    private const double FLAG_THRESH = 0.5;
-    private const double BLOCK_THRESH = 0.85;
 
     private const string SYSTEM_PROMPT = """
         You are a content moderation AI. Analyze the given chat message and respond ONLY with a valid JSON object.
@@ -47,63 +46,36 @@ public class OpenAIModerationService
         """;
 
     public OpenAIModerationService(
-        HttpClient http,
-        IConfiguration config,
+        AiChatProvider ai,
         ILogger<OpenAIModerationService> logger)
     {
-        _http = http;
-        _apiKey = config["Groq:ApiKey"] ?? config["OpenAI:ApiKey"] ?? "";
+        _ai = ai;
         _logger = logger;
     }
 
     public async Task<ModerationResult> CheckTextAsync(string content)
     {
-        // Skip if no key configured
-        if (string.IsNullOrWhiteSpace(_apiKey) || _apiKey.StartsWith("YOUR_"))
-        {
-            _logger.LogDebug("Moderation skipped — no API key configured");
-            return ModerationResult.Clean();
-        }
-
         try
         {
-            var payload = new
-            {
-                model = MODEL,
-                messages = new[]
+            // AiChatProvider skips providers without a key and returns ""
+            // when none answered — treated as clean (fail open), as before.
+            var text = await _ai.CompleteAsync(new AiChatProvider.ChatRequest(
+                new[]
                 {
-                    new { role = "system", content = SYSTEM_PROMPT },
-                    new { role = "user",   content = $"Moderate this message: \"{content}\"" }
+                    new AiChatProvider.ChatMessage("system", SYSTEM_PROMPT),
+                    new AiChatProvider.ChatMessage("user", $"Moderate this message: \"{content}\""),
                 },
-                temperature = 0.0,
-                max_tokens = 150,
-                stream = false
-            };
+                Temperature: 0.0,
+                MaxTokens: 150));
 
-            var json = JsonSerializer.Serialize(payload);
-            var request = new HttpRequestMessage(HttpMethod.Post, GROQ_URL);
-            request.Headers.Add("Authorization", $"Bearer {_apiKey}");
-            request.Content = new StringContent(json, Encoding.UTF8, "application/json");
-
-            var response = await _http.SendAsync(request);
-
-            if (!response.IsSuccessStatusCode)
+            if (string.IsNullOrWhiteSpace(text))
             {
-                var errBody = await response.Content.ReadAsStringAsync();
-                _logger.LogWarning("Groq API error: {Status} — {Body}", response.StatusCode, errBody);
+                _logger.LogDebug("Moderation skipped — no AI provider answered");
                 return ModerationResult.Clean();
             }
 
-            var body = await response.Content.ReadAsStringAsync();
-            var parsed = JsonSerializer.Deserialize<JsonElement>(body);
-            var text = parsed
-                .GetProperty("choices")[0]
-                .GetProperty("message")
-                .GetProperty("content")
-                .GetString() ?? "";
-
-            // Parse JSON from Groq response
             var result = ParseGroqResult(text, content);
+            result.RawResponse = text;
             _logger.LogDebug("Moderation result for msg [{Preview}]: {Action} (conf: {Conf:P0})",
                 content.Length > 30 ? content[..30] + "..." : content,
                 result.Action, result.Confidence);

@@ -89,6 +89,19 @@ public class OpenMicHub : Hub
     private static readonly HashSet<string> AllowedPrivacy = new() { "public", "private" };
 
     private static string RoomGroup(string roomId) => $"om:{roomId}";
+
+    // Private rooms whose invite code this CONNECTION already passed.
+    // Only JoinOpenMicRoom sends the code, but every method re-runs
+    // AuthorizeAsync — so in a private room the audience could join and
+    // then hit "Invite code required." on JoinQueue, reactions, etc.
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<
+        string, System.Collections.Concurrent.ConcurrentDictionary<string, byte>> VerifiedPrivateRooms = new();
+
+    public override async Task OnDisconnectedAsync(Exception? exception)
+    {
+        VerifiedPrivateRooms.TryRemove(Context.ConnectionId, out _);
+        await base.OnDisconnectedAsync(exception);
+    }
     private static string McGroup(string roomId) => $"om-mc:{roomId}";
 
     private async Task<(MehfilRoom room, bool isMc)> AuthorizeAsync(string roomId, CancellationToken ct, string? inviteCode = null)
@@ -106,9 +119,15 @@ public class OpenMicHub : Hub
         if (cfg is not null && string.Equals(cfg.Privacy, "private", StringComparison.OrdinalIgnoreCase))
         {
             var isMc = string.Equals(room.HostUserId, meId, StringComparison.OrdinalIgnoreCase);
-            if (!isMc && (string.IsNullOrWhiteSpace(inviteCode) ||
-                          !string.Equals(inviteCode.Trim(), cfg.InviteCode, StringComparison.OrdinalIgnoreCase)))
-                throw new HubException("Invite code required.");
+            var alreadyVerified = VerifiedPrivateRooms.TryGetValue(Context.ConnectionId, out var verified)
+                                  && verified.ContainsKey(roomId);
+            if (!isMc && !alreadyVerified)
+            {
+                if (string.IsNullOrWhiteSpace(inviteCode) ||
+                    !string.Equals(inviteCode.Trim(), cfg.InviteCode, StringComparison.OrdinalIgnoreCase))
+                    throw new HubException("Invite code required.");
+                VerifiedPrivateRooms.GetOrAdd(Context.ConnectionId, _ => new()).TryAdd(roomId, 0);
+            }
         }
 
         var isMcRole = string.Equals(room.HostUserId, meId, StringComparison.OrdinalIgnoreCase);
