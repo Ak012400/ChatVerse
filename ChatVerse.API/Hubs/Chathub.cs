@@ -453,6 +453,17 @@ public class ChatHub : Hub
             return;
         }
 
+        // Blocking promises "they can't call or DM you anymore" — enforce
+        // it here (calls already checked, DMs didn't). Either direction
+        // blocks; the message stays neutral so it doesn't reveal who
+        // blocked whom.
+        if (await _mongo.IsBlockedAsync(recipientId, senderId) ||
+            await _mongo.IsBlockedAsync(senderId, recipientId))
+        {
+            await Clients.Caller.SendAsync("Error", "You can't message this user.");
+            return;
+        }
+
         var convId = Infrastructure.Persistence.MongoDB.MongoService.ConversationIdFor(senderId, recipientId);
 
         // Mirror room messages: detect Spotify links server-side so DM
@@ -567,6 +578,21 @@ public class ChatHub : Hub
         var currentUserId = Context.UserIdentifier;
         if (string.IsNullOrEmpty(currentUserId)) return;
 
+        // Same trust gate as random GROUP calls (RandomGroupController):
+        // accounts pushed below the "restricted" band — e.g. after NSFW
+        // strikes — must not keep matching strangers on 1-on-1 video.
+        // Read fresh (not from the JWT) so a recent penalty applies now.
+        if (Guid.TryParse(currentUserId, out var currentGuid))
+        {
+            var trustScore = await _userState.GetTrustScoreAsync(currentGuid);
+            if (trustScore < TrustBands.RestrictedMax)
+            {
+                await Clients.Caller.SendAsync("MatchRejected",
+                    "Your trust score is too low for random video chat right now.");
+                return;
+            }
+        }
+
         // अगर यूज़र पहले से Queue में है, तो उसे दोबारा मत डालो
         // Redis-backed match queue — safe across multiple API replicas.
         // Replaces the legacy static ConcurrentQueue which silently
@@ -591,6 +617,11 @@ public class ChatHub : Hub
                 $"{currentUserId},{partnerUserId}",
                 TimeSpan.FromHours(4));
 
+            // Remember who is paired with whom so the signalling relays
+            // below only forward between actual partners.
+            await _redis.SetStringAsync(MatchPartnerKey(currentUserId), partnerUserId, MatchPairTtl);
+            await _redis.SetStringAsync(MatchPartnerKey(partnerUserId), currentUserId, MatchPairTtl);
+
             await Clients.User(currentUserId).SendAsync("MatchFound", randomRoomId, partnerUserId, true);
             await Clients.User(partnerUserId).SendAsync("MatchFound", randomRoomId, currentUserId, false);
         }
@@ -611,27 +642,50 @@ public class ChatHub : Hub
     }
     // ── 📞 WEBRTC SIGNALING METHODS ──
 
+    // Pairing guard. These relays used to forward to ANY user id the
+    // caller supplied, so anyone who knew a user's id (ids are visible in
+    // rooms, DMs, game lobbies) could push fake offers at them or send
+    // "PartnerLeft" and kill their random call. Now a relay only goes to
+    // the partner the matchmaker actually paired you with.
+    private static string MatchPartnerKey(string userId) => $"match:partner:{userId}";
+    private static readonly TimeSpan MatchPairTtl = TimeSpan.FromHours(4);
+
+    private async Task<bool> IsMatchedWithAsync(string partnerId)
+    {
+        var me = Context.UserIdentifier;
+        if (string.IsNullOrEmpty(me) || string.IsNullOrEmpty(partnerId)) return false;
+        return await _redis.GetStringAsync(MatchPartnerKey(me)) == partnerId;
+    }
+
     // 1. Offer भेजना
     public async Task SendWebRTCOffer(string partnerId, string sdp)
     {
+        if (!await IsMatchedWithAsync(partnerId)) return;
         await Clients.User(partnerId).SendAsync("ReceiveOffer", Context.UserIdentifier, sdp);
     }
 
     // 2. Answer भेजना
     public async Task SendWebRTCAnswer(string partnerId, string sdp)
     {
+        if (!await IsMatchedWithAsync(partnerId)) return;
         await Clients.User(partnerId).SendAsync("ReceiveAnswer", Context.UserIdentifier, sdp);
     }
 
     // 3. ICE Candidates (नेटवर्क का रास्ता) भेजना
     public async Task SendIceCandidate(string partnerId, string candidate)
     {
+        if (!await IsMatchedWithAsync(partnerId)) return;
         await Clients.User(partnerId).SendAsync("ReceiveIceCandidate", Context.UserIdentifier, candidate);
     }
 
     // 4. जब कोई "Skip" या "Disconnect" दबाए
     public async Task EndMatch(string partnerId)
     {
+        if (!await IsMatchedWithAsync(partnerId)) return;
+        // Unpair both sides so a later relay can't reach the old partner.
+        await _redis.DeleteKeyAsync(MatchPartnerKey(Context.UserIdentifier!));
+        if (await _redis.GetStringAsync(MatchPartnerKey(partnerId)) == Context.UserIdentifier)
+            await _redis.DeleteKeyAsync(MatchPartnerKey(partnerId));
         await Clients.User(partnerId).SendAsync("PartnerLeft");
     }
 

@@ -6,6 +6,8 @@ using ChatVerse.Infrastructure.ExternalServices.Email;
 using ChatVerse.Infrastructure.Persistence.Redis;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 
 namespace ChatVerse.API.Controllers;
@@ -36,6 +38,28 @@ public class AuthController : ControllerBase
         _config = config;
         _logger = logger;
     }
+
+    // ── Brute-force guards ─────────────────────────────────────────
+    // A 6-digit code has only 900k values; without a cap on wrong
+    // guesses, the password-reset code could be brute-forced within its
+    // 15-minute life → account takeover. Each issued code now allows
+    // MaxCodeAttempts wrong guesses, then it's burned and a new one must
+    // be requested (which is itself limited to 3 per 15 min).
+    private const int MaxCodeAttempts = 5;
+    private static readonly TimeSpan CodeAttemptWindow = TimeSpan.FromMinutes(15);
+    // Wrong passwords per email before sign-in is paused for the window.
+    private const int MaxLoginFailures = 10;
+    private static readonly TimeSpan LoginFailureWindow = TimeSpan.FromMinutes(15);
+
+    private static string NormalizeEmail(string? email) => (email ?? "").Trim().ToLowerInvariant();
+    private static string CodeAttemptsKey(string purpose, string email) => $"auth:code-attempts:{purpose}:{NormalizeEmail(email)}";
+    private static string LoginFailKey(string email) => $"auth:login-fail:{NormalizeEmail(email)}";
+
+    /// <summary>Constant-time code comparison (no early exit on the first
+    /// differing character).</summary>
+    private static bool CodesMatch(string stored, string? supplied) =>
+        supplied is not null &&
+        CryptographicOperations.FixedTimeEquals(Encoding.UTF8.GetBytes(stored), Encoding.UTF8.GetBytes(supplied.Trim()));
 
     // ============================================================
     //  POST /api/auth/guest
@@ -98,7 +122,10 @@ public class AuthController : ControllerBase
     {
         if (!ModelState.IsValid)
             return BadRequest(ApiResponse.Fail("Invalid request data"));
-        if (!req.Email.Contains('@'))
+        // Store emails lowercase + trimmed so lookups never depend on how
+        // the user typed it.
+        var email = NormalizeEmail(req.Email);
+        if (!email.Contains('@'))
             return BadRequest(ApiResponse.Fail("Invalid email address"));
         if (req.Password.Length < 8)
             return BadRequest(ApiResponse.Fail("Password must be at least 8 characters"));
@@ -109,14 +136,14 @@ public class AuthController : ControllerBase
         // real guarantee, but checking up front avoids wasting an OTP
         // and lets the form react instantly.
         var (emailTaken, usernameTaken) =
-            await _postgres.CheckRegistrationAvailabilityAsync(req.Email, req.Username);
+            await _postgres.CheckRegistrationAvailabilityAsync(email, req.Username);
         if (emailTaken)
             return Conflict(ApiResponse.Fail("This email is already registered"));
         if (usernameTaken)
             return Conflict(ApiResponse.Fail("This username is already taken"));
 
         // Rate-limit OTPs BEFORE doing the work (3 per 15 min per email).
-        var allowed = await _redis.TryAllowOtpRequestAsync(req.Email);
+        var allowed = await _redis.TryAllowOtpRequestAsync(email);
         if (!allowed)
             return StatusCode(429, ApiResponse.Fail(
                 "Too many OTP requests. Try again in 15 minutes."));
@@ -126,13 +153,14 @@ public class AuthController : ControllerBase
         var intent = JsonSerializer.Serialize(new
         {
             username = req.Username,
-            email = req.Email,
+            email,
             passwordHash
         });
-        await _redis.SetRegistrationIntentAsync(req.Email, intent);
+        await _redis.SetRegistrationIntentAsync(email, intent);
 
         var otpCode = GenerateOtpCode();
-        await _redis.SetRegistrationOtpAsync(req.Email, otpCode);
+        await _redis.SetRegistrationOtpAsync(email, otpCode);
+        await _redis.DeleteKeyAsync(CodeAttemptsKey("register", email)); // fresh code, fresh attempts
 
         // Fire-and-forget the SMTP send so a slow / unreachable mail
         // provider can't block the HTTP response. If SendOtpEmailAsync
@@ -140,7 +168,7 @@ public class AuthController : ControllerBase
         // by the email service itself. The user still gets a 200 OK
         // immediately — they'll discover the missing email via the
         // VerifyOtp page's "didn't get a code?" resend button.
-        var bgEmail = req.Email;
+        var bgEmail = email;
         var bgCode = otpCode;
         _ = Task.Run(async () =>
         {
@@ -160,7 +188,7 @@ public class AuthController : ControllerBase
 
         return Ok(ApiResponse<object>.Ok(new
         {
-            email = req.Email,
+            email,
             otpSent = true,
             expiresIn = $"{Otp.ExpiryMinutes} minutes"
         }, "OTP sent. Check your email to finish creating your account."));
@@ -179,14 +207,30 @@ public class AuthController : ControllerBase
         if (!ModelState.IsValid)
             return BadRequest(ApiResponse.Fail("Invalid request data"));
 
-        var storedOtp = await _redis.GetRegistrationOtpAsync(req.Email);
+        var email = NormalizeEmail(req.Email);
+        var attemptsKey = CodeAttemptsKey("register", email);
+        if (await _redis.GetCounterAsync(attemptsKey) >= MaxCodeAttempts)
+            return StatusCode(429, ApiResponse.Fail(
+                "Too many wrong codes. Tap \"Resend code\" to get a new one."));
+
+        var storedOtp = await _redis.GetRegistrationOtpAsync(email);
         if (storedOtp == null)
             return BadRequest(ApiResponse.Fail(
                 "OTP has expired or was never requested. Please register again."));
-        if (!string.Equals(storedOtp, req.Code, StringComparison.Ordinal))
+        if (!CodesMatch(storedOtp, req.Code))
+        {
+            var wrong = await _redis.IncrementCounterAsync(attemptsKey, CodeAttemptWindow);
+            if (wrong >= MaxCodeAttempts)
+            {
+                // Burn the code — a new one must be requested.
+                await _redis.DeleteRegistrationOtpAsync(email);
+                return StatusCode(429, ApiResponse.Fail(
+                    "Too many wrong codes. Tap \"Resend code\" to get a new one."));
+            }
             return BadRequest(ApiResponse.Fail("Invalid OTP code"));
+        }
 
-        var intentJson = await _redis.GetRegistrationIntentAsync(req.Email);
+        var intentJson = await _redis.GetRegistrationIntentAsync(email);
         if (intentJson == null)
         {
             // Intent expired before the OTP did — rare edge case (different TTLs).
@@ -227,8 +271,9 @@ public class AuthController : ControllerBase
         }
 
         // OTP good + user created — burn the staged data.
-        await _redis.DeleteRegistrationOtpAsync(req.Email);
-        await _redis.DeleteRegistrationIntentAsync(req.Email);
+        await _redis.DeleteRegistrationOtpAsync(email);
+        await _redis.DeleteRegistrationIntentAsync(email);
+        await _redis.DeleteKeyAsync(attemptsKey);
 
         // Flip the email-verified flag (default insert is false).
         await _postgres.MarkEmailVerifiedAsync(userId!.Value);
@@ -273,7 +318,7 @@ public class AuthController : ControllerBase
         await _redis.SetUserOnlineAsync(userId.Value.ToString());
 
         // Welcome email (fire and forget)
-        var emailForBg = req.Email;
+        var emailForBg = email;
         var usernameForBg = intent.Username;
         _ = Task.Run(async () =>
         {
@@ -490,11 +535,21 @@ public class AuthController : ControllerBase
         if (!ModelState.IsValid)
             return BadRequest(ApiResponse.Fail("Invalid request data"));
 
-        var record = await _postgres.GetUserAuthByEmailAsync(req.Email);
+        // Password brute-force guard (counted for unknown emails too, so
+        // the response doesn't reveal which emails exist).
+        var failKey = LoginFailKey(req.Email);
+        if (await _redis.GetCounterAsync(failKey) >= MaxLoginFailures)
+            return StatusCode(429, ApiResponse.Fail(
+                "Too many failed sign-in attempts. Try again in 15 minutes or reset your password."));
+
+        var record = await _postgres.GetUserAuthByEmailAsync(NormalizeEmail(req.Email));
 
         // Generic message to avoid leaking which half (email or password) is wrong.
         if (record == null || string.IsNullOrEmpty(record.PasswordHash))
+        {
+            await _redis.IncrementCounterAsync(failKey, LoginFailureWindow);
             return StatusCode(401, ApiResponse.Fail("Invalid email or password"));
+        }
 
         // Status gates first — banned/suspended users shouldn't even hit hash compare.
         if (string.Equals(record.Status, "banned", StringComparison.OrdinalIgnoreCase))
@@ -504,7 +559,11 @@ public class AuthController : ControllerBase
 
         var (isValid, needsRehash) = PasswordHasher.Verify(req.Password, record.PasswordHash);
         if (!isValid)
+        {
+            await _redis.IncrementCounterAsync(failKey, LoginFailureWindow);
             return StatusCode(401, ApiResponse.Fail("Invalid email or password"));
+        }
+        await _redis.DeleteKeyAsync(failKey);
 
         // Belt-and-braces: with the new OTP-first flow this should never
         // trigger for new accounts, but legacy rows that were created
@@ -574,21 +633,23 @@ public class AuthController : ControllerBase
     [AllowAnonymous]
     public async Task<IActionResult> ResendOtp([FromBody] ResendOtpRequest req)
     {
-        var intent = await _redis.GetRegistrationIntentAsync(req.Email);
+        var email = NormalizeEmail(req.Email);
+        var intent = await _redis.GetRegistrationIntentAsync(email);
         if (intent == null)
             return BadRequest(ApiResponse.Fail(
                 "Your registration session expired. Please register again."));
 
-        var allowed = await _redis.TryAllowOtpRequestAsync(req.Email);
+        var allowed = await _redis.TryAllowOtpRequestAsync(email);
         if (!allowed)
             return StatusCode(429, ApiResponse.Fail(
                 "Too many requests. Try again in 15 minutes."));
 
         var otpCode = GenerateOtpCode();
-        await _redis.SetRegistrationOtpAsync(req.Email, otpCode);
+        await _redis.SetRegistrationOtpAsync(email, otpCode);
+        await _redis.DeleteKeyAsync(CodeAttemptsKey("register", email)); // fresh code, fresh attempts
 
         // Fire-and-forget — same rationale as Register. Respond immediately.
-        var bgEmail = req.Email;
+        var bgEmail = email;
         var bgCode = otpCode;
         _ = Task.Run(async () =>
         {
@@ -616,27 +677,29 @@ public class AuthController : ControllerBase
     [AllowAnonymous]
     public async Task<IActionResult> ForgotPassword([FromBody] ForgotPasswordRequest req)
     {
-        if (string.IsNullOrWhiteSpace(req.Email) || !req.Email.Contains('@'))
+        var email = NormalizeEmail(req.Email);
+        if (string.IsNullOrWhiteSpace(email) || !email.Contains('@'))
             return BadRequest(ApiResponse.Fail("Invalid email"));
 
         // Rate-limit same as OTP — 3 per 15 min.
-        var allowed = await _redis.TryAllowOtpRequestAsync(req.Email);
+        var allowed = await _redis.TryAllowOtpRequestAsync(email);
         if (!allowed)
         {
             // Still return a generic OK to avoid leaking the throttle.
             return Ok(ApiResponse.Ok("If that account exists, we've sent a reset code."));
         }
 
-        var record = await _postgres.GetUserAuthByEmailAsync(req.Email);
+        var record = await _postgres.GetUserAuthByEmailAsync(email);
         if (record != null && record.IsEmailVerified)
         {
             var code = GenerateOtpCode();
-            await _redis.SetPasswordResetCodeAsync(req.Email, code);
+            await _redis.SetPasswordResetCodeAsync(email, code);
+            await _redis.DeleteKeyAsync(CodeAttemptsKey("reset", email)); // fresh code, fresh attempts
             // Fire-and-forget (see Register). The endpoint must respond in
             // constant time anyway to avoid account-enumeration leaks via
             // timing, so blocking on SMTP would be a bug regardless of
             // performance considerations.
-            var bgEmail = req.Email;
+            var bgEmail = email;
             var bgCode = code;
             _ = Task.Run(async () =>
             {
@@ -670,22 +733,49 @@ public class AuthController : ControllerBase
         if (req.NewPassword.Length < 8)
             return BadRequest(ApiResponse.Fail("Password must be at least 8 characters"));
 
-        var stored = await _redis.GetPasswordResetCodeAsync(req.Email);
+        var email = NormalizeEmail(req.Email);
+        var attemptsKey = CodeAttemptsKey("reset", email);
+        if (await _redis.GetCounterAsync(attemptsKey) >= MaxCodeAttempts)
+            return StatusCode(429, ApiResponse.Fail(
+                "Too many wrong codes. Request a new reset code."));
+
+        var stored = await _redis.GetPasswordResetCodeAsync(email);
         if (stored == null)
             return BadRequest(ApiResponse.Fail("Reset code has expired. Request a new one."));
-        if (!string.Equals(stored, req.Code, StringComparison.Ordinal))
+        if (!CodesMatch(stored, req.Code))
+        {
+            var wrong = await _redis.IncrementCounterAsync(attemptsKey, CodeAttemptWindow);
+            if (wrong >= MaxCodeAttempts)
+            {
+                // Burn the code — a new one must be requested.
+                await _redis.DeletePasswordResetCodeAsync(email);
+                return StatusCode(429, ApiResponse.Fail(
+                    "Too many wrong codes. Request a new reset code."));
+            }
             return BadRequest(ApiResponse.Fail("Invalid reset code"));
+        }
 
-        var record = await _postgres.GetUserAuthByEmailAsync(req.Email);
+        var record = await _postgres.GetUserAuthByEmailAsync(email);
         if (record == null)
             return BadRequest(ApiResponse.Fail("Account not found"));
 
         var newHash = PasswordHasher.Hash(req.NewPassword);
         await _postgres.UpdatePasswordHashAsync(record.UserId, newHash);
-        await _redis.DeletePasswordResetCodeAsync(req.Email);
+        await _redis.DeletePasswordResetCodeAsync(email);
+        await _redis.DeleteKeyAsync(attemptsKey);
+        await _redis.DeleteKeyAsync(LoginFailKey(email));
 
-        // Best-effort: invalidate any active session so other devices are kicked.
-        try { await _redis.DeleteSessionAsync(record.UserId.ToString()); } catch { /* ignore */ }
+        // Sign out every device: JWTs issued before now stop validating
+        // (see OnTokenValidated in Program.cs). Previously only the Redis
+        // session marker was deleted, which nothing checks — so a stolen
+        // token kept working for up to 24h after the password was reset.
+        try
+        {
+            var lifetime = TimeSpan.FromHours(int.Parse(_config["Jwt:ExpiryHours"] ?? "24") + 1);
+            await _redis.RevokeTokensIssuedBeforeAsync(record.UserId.ToString(), DateTime.UtcNow, lifetime);
+            await _redis.DeleteSessionAsync(record.UserId.ToString());
+        }
+        catch (Exception ex) { _logger.LogWarning(ex, "Token revocation after password reset failed"); }
 
         _logger.LogInformation("Password reset for user {UserId}", record.UserId);
 
@@ -712,58 +802,19 @@ public class AuthController : ControllerBase
     // ============================================================
     [HttpPost("upgrade")]
     [Authorize]
-    public async Task<IActionResult> UpgradeGuest([FromBody] RegisterRequest req)
+    public IActionResult UpgradeGuest()
     {
-        var userId = JwtService.GetUserId(User);
-        var isGuest = JwtService.GetIsGuest(User);
-
-        if (!isGuest)
-            return BadRequest(ApiResponse.Fail("Account is already registered"));
-
-        if (req.Password.Length < 8)
-            return BadRequest(ApiResponse.Fail("Password must be at least 8 characters"));
-
-        var passwordHash = PasswordHasher.Hash(req.Password);
-        var (success, error) = await _postgres.UpgradeGuestToUserAsync(
-            userId, req.Email, passwordHash);
-
-        if (!success)
-        {
-            var message = error switch
-            {
-                "EMAIL_TAKEN" => "This email is already registered",
-                "GUEST_NOT_FOUND" => "Guest session not found",
-                _ => "Upgrade failed"
-            };
-            return Conflict(ApiResponse.Fail(message));
-        }
-
-        // Send OTP for email verification
-        var allowed = await _redis.TryAllowOtpRequestAsync(req.Email);
-        if (allowed)
-        {
-            var otpCode = GenerateOtpCode();
-            var expiresAt = DateTime.UtcNow.AddMinutes(Otp.ExpiryMinutes);
-            await _postgres.UpsertOtpAsync(req.Email, otpCode, OtpPurpose.EmailVerification, expiresAt);
-            // Fire-and-forget — same pattern as Register / Resend.
-            var bgEmail = req.Email;
-            var bgCode = otpCode;
-            _ = Task.Run(async () =>
-            {
-                try
-                {
-                    var ok = await _email.SendOtpEmailAsync(bgEmail, bgCode, "email_verification");
-                    _logger.Log(ok ? LogLevel.Information : LogLevel.Warning,
-                        "Upgrade OTP {Status} for {Email}", ok ? "OK" : "FAILED", bgEmail);
-                }
-                catch (Exception ex)
-                {
-                    _logger.LogError(ex, "Background upgrade OTP send threw for {Email}", bgEmail);
-                }
-            });
-        }
-
-        return Ok(ApiResponse.Ok("Account upgraded. Please verify your email."));
+        // Disabled. The old flow attached an UNVERIFIED email + password to
+        // the guest row and stored the OTP in the Postgres otp table — but
+        // /verify-otp only checks the Redis registration OTP, so that code
+        // could never be verified and the account could never sign in
+        // (login requires a verified email). Worse, any guest could claim
+        // someone else's address this way: the real owner then got "email
+        // already registered" on signup and no reset code (reset requires
+        // a verified email). The UI never called this endpoint; guests
+        // create a full account through /register (OTP-first) instead.
+        return StatusCode(410, ApiResponse.Fail(
+            "Guest upgrade is no longer available. Please create an account with Sign up."));
     }
 
     // ============================================================
@@ -790,7 +841,10 @@ public class AuthController : ControllerBase
 
     private static string GenerateOtpCode()
     {
-        return Random.Shared.Next(100000, 999999).ToString();
+        // Cryptographically secure (System.Random is predictable from its
+        // outputs, and guest usernames expose those). Upper bound is
+        // exclusive, so 1_000_000 makes 999999 reachable too.
+        return RandomNumberGenerator.GetInt32(100000, 1_000_000).ToString();
     }
 
     private static readonly string[] Adjectives =

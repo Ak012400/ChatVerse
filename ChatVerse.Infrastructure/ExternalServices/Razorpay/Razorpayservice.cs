@@ -105,8 +105,8 @@ public class RazorpayService
         {
             using var hmac = new HMACSHA256(Encoding.UTF8.GetBytes(_webhookSecret));
             var computed = hmac.ComputeHash(Encoding.UTF8.GetBytes(payload));
-            var expected = Convert.ToHexString(computed).ToLower();
-            return expected == signature.ToLower();
+            var expected = Convert.ToHexString(computed).ToLowerInvariant();
+            return HexEquals(expected, signature);
         }
         catch (Exception ex)
         {
@@ -127,8 +127,8 @@ public class RazorpayService
             var message = $"{orderId}|{paymentId}";
             using var hmac = new HMACSHA256(Encoding.UTF8.GetBytes(_keySecret));
             var computed = hmac.ComputeHash(Encoding.UTF8.GetBytes(message));
-            var expected = Convert.ToHexString(computed).ToLower();
-            return expected == signature.ToLower();
+            var expected = Convert.ToHexString(computed).ToLowerInvariant();
+            return HexEquals(expected, signature);
         }
         catch (Exception ex)
         {
@@ -136,6 +136,15 @@ public class RazorpayService
             return false;
         }
     }
+
+    /// <summary>Constant-time comparison of a computed HMAC (lowercase hex)
+    /// with the supplied one — `==` exits on the first differing byte,
+    /// which leaks timing information about the expected signature.</summary>
+    private static bool HexEquals(string expectedLowerHex, string? supplied) =>
+        !string.IsNullOrEmpty(supplied) &&
+        CryptographicOperations.FixedTimeEquals(
+            Encoding.ASCII.GetBytes(expectedLowerHex),
+            Encoding.ASCII.GetBytes(supplied.Trim().ToLowerInvariant()));
 }
 
 // ── Result models ─────────────────────────────────────────────

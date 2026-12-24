@@ -520,6 +520,50 @@ public class RedisService
         => await _db.KeyDeleteAsync(RedisKeys.NsfwReports(sessionId, violatorId));
 
     // ============================================================
+    //  BRUTE-FORCE COUNTERS
+    //  Fixed-window counters for wrong OTP / reset-code / password
+    //  attempts. The TTL is set on the first hit only, so the window
+    //  doesn't slide forward with every attempt.
+    // ============================================================
+
+    public async Task<long> IncrementCounterAsync(string key, TimeSpan window)
+    {
+        var count = await _db.StringIncrementAsync(key);
+        if (count == 1) await _db.KeyExpireAsync(key, window);
+        return count;
+    }
+
+    public async Task<long> GetCounterAsync(string key)
+    {
+        var val = await _db.StringGetAsync(key);
+        return val.HasValue && long.TryParse(val, out var n) ? n : 0;
+    }
+
+    // ============================================================
+    //  TOKEN REVOCATION
+    //  JWTs are stateless, so a password reset (or ban) can't "recall"
+    //  tokens already handed out. Instead we remember "tokens issued
+    //  before this unix second are dead" per user; the JWT bearer
+    //  OnTokenValidated hook rejects older tokens. The marker only needs
+    //  to outlive the longest possible token, hence the TTL.
+    // ============================================================
+
+    private static string RevokedBeforeKey(string userId) => $"auth:revoked-before:{userId}";
+
+    public async Task RevokeTokensIssuedBeforeAsync(string userId, DateTime utcNow, TimeSpan maxTokenLifetime)
+    {
+        var unix = new DateTimeOffset(utcNow).ToUnixTimeSeconds();
+        await _db.StringSetAsync(RevokedBeforeKey(userId), unix, maxTokenLifetime);
+    }
+
+    /// <summary>Unix seconds; tokens with nbf strictly before this are revoked.</summary>
+    public async Task<long?> GetTokensRevokedBeforeAsync(string userId)
+    {
+        var val = await _db.StringGetAsync(RevokedBeforeKey(userId));
+        return val.HasValue && long.TryParse(val, out var unix) ? unix : null;
+    }
+
+    // ============================================================
     //  GENERIC HELPERS
     // ============================================================
 
