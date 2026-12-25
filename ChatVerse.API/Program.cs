@@ -71,6 +71,7 @@ try
         builder.Configuration.GetSection("Moderation"));
     builder.Services.AddSingleton<ChatVerse.API.Moderation.ModerationPolicy>();
     builder.Services.AddScoped<ChatVerse.API.Moderation.EventChatModerator>();
+    builder.Services.AddScoped<ChatVerse.API.Moderation.DatingAgeGate>();
 
     // ── JwtService ────────────────────────────────────────────────
     builder.Services.AddSingleton<JwtService>();

@@ -44,6 +44,35 @@ public sealed class ModerationPolicyOptions
 
     /// <summary>Random group video with strangers.</summary>
     public VideoSurfaceOptions RandomGroupVideo { get; set; } = new() { TrustGate = true, NsfwScan = true };
+
+    /// <summary>Dating features (Ghost Date, PYAAR LIVE, Love Triangle, Ghost
+    /// room pairing) only for age-verified adults. OFF for now (Dec 2026
+    /// decision); env <c>Moderation__DatingAdultsOnly=true</c> turns it on.
+    /// Independent of the Enabled master switch — it's a safety gate.</summary>
+    public bool DatingAdultsOnly { get; set; } = false;
+}
+
+/// <summary>Refuses dating-feature sign-ups from people who aren't
+/// age-verified, when Moderation__DatingAdultsOnly is on.</summary>
+public sealed class DatingAgeGate
+{
+    private readonly ModerationPolicy _policy;
+    private readonly ChatVerse.Infrastructure.Services.UserState.UserStateService _userState;
+
+    public DatingAgeGate(ModerationPolicy policy, ChatVerse.Infrastructure.Services.UserState.UserStateService userState)
+    {
+        _policy = policy;
+        _userState = userState;
+    }
+
+    public async Task EnsureAllowedAsync(System.Security.Claims.ClaimsPrincipal user, string feature)
+    {
+        if (!_policy.DatingAdultsOnly) return;
+        if (ChatVerse.API.Extensions.JwtService.GetIsGuest(user)
+            || !await _userState.GetAgeVerifiedAsync(ChatVerse.API.Extensions.JwtService.GetUserId(user)))
+            throw new Microsoft.AspNetCore.SignalR.HubException(
+                $"{feature} is for verified adults (18+). Verify your age in Profile to join.");
+    }
 }
 
 public sealed class TextSurfaceOptions
@@ -75,6 +104,7 @@ public sealed class ModerationPolicy
 
     public bool RandomVideoTrustGate => O.Enabled && O.RandomVideo.TrustGate;
     public bool RandomGroupVideoTrustGate => O.Enabled && O.RandomGroupVideo.TrustGate;
+    public bool DatingAdultsOnly => O.DatingAdultsOnly;
 
     /// <summary>The flags the browser needs (non-sensitive).</summary>
     public object ToClientDto() => new
@@ -82,5 +112,6 @@ public sealed class ModerationPolicy
         enabled = O.Enabled,
         randomVideo = new { nsfwScan = O.Enabled && O.RandomVideo.NsfwScan },
         randomGroupVideo = new { nsfwScan = O.Enabled && O.RandomGroupVideo.NsfwScan },
+        datingAdultsOnly = O.DatingAdultsOnly,
     };
 }

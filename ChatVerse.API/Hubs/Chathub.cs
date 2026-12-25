@@ -871,6 +871,11 @@ public class ChatHub : Hub
     //   "screenshare" → LiveKit screen-share path (Netflix-style sites)
     private const string TheaterModeCobrowse = "cobrowse";
     private const string TheaterModeScreenShare = "screenshare";
+    //   "ott"         → everyone opens the title on their OWN subscription
+    //                   (Netflix / Prime …); the ChatVerse browser extension
+    //                   keeps play / pause / seek in sync via the same
+    //                   TheaterControlChanged events. The url is the title link.
+    private const string TheaterModeOtt = "ott";
 
     // Hard cap — a theater room can't outlive 8 hours. Even if users
     // forget to close it, server expires the state automatically. The
@@ -885,14 +890,30 @@ public class ChatHub : Hub
         var userId = JwtService.GetUserId(Context.User!).ToString();
         var username = JwtService.GetUsername(Context.User!);
 
+        // Removed by the creator → straight back out.
+        if (await _redis.KeyExistsAsync(Theater.BanKey(roomName, userId)))
+        {
+            await Clients.Caller.SendAsync("KickedFromTheater", new { roomName, byUsername = (string?)null, at = DateTime.UtcNow });
+            return;
+        }
+        // Ended (or never created) rooms can't be revived by joining.
+        var meta = await _redis.GetStringAsync(Theater.MetaKey(roomName));
+        if (roomName.StartsWith(Theater.SlugPrefix) && string.IsNullOrEmpty(meta))
+        {
+            await Clients.Caller.SendAsync("TheaterEnded", new { reason = "not_found", byUsername = (string?)null, at = DateTime.UtcNow });
+            return;
+        }
+
         await Groups.AddToGroupAsync(Context.ConnectionId, TheaterGroupFor(roomName));
 
         // ── Presence + creator tracking
-        //   The first joiner becomes the room creator (per-room TTL of
-        //   8 hours — same as the state cap). Subsequent joiners just
-        //   add themselves to the presence set.
+        //   The creator is whoever CREATED the room (recorded at create
+        //   time). It used to be "whoever's page connected first", so a
+        //   guest opening the link before the host became the creator and
+        //   could end the room or kick the host. The cache below is only a
+        //   fallback for rooms without a creation record.
         var existingCreator = await _redis.GetStringAsync(TheaterCreatorCacheKey(roomName));
-        if (string.IsNullOrEmpty(existingCreator))
+        if (string.IsNullOrEmpty(existingCreator) && string.IsNullOrEmpty(meta))
         {
             await _redis.SetStringAsync(TheaterCreatorCacheKey(roomName), $"{userId}|{username}", TheaterMaxLifetime);
         }
@@ -1008,6 +1029,18 @@ public class ChatHub : Hub
         });
 
         await CleanupTheaterRoomAsync(roomName);
+        // Really close it: drop the creation record (no new tokens / joins)
+        // and the LiveKit room (everyone's audio/video ends). Before, the
+        // old link still worked and the "ended" room carried on.
+        await _redis.DeleteKeyAsync(Theater.MetaKey(roomName));
+        try
+        {
+            using var scope = _scopeFactory.CreateScope();
+            await scope.ServiceProvider
+                .GetRequiredService<ChatVerse.Infrastructure.Services.LiveKit.LiveKitService>()
+                .DeleteRoomAsync(roomName);
+        }
+        catch (Exception ex) { _logger.LogWarning(ex, "Theater LiveKit close failed for {Room}", roomName); }
     }
 
     /// <summary>
@@ -1049,6 +1082,30 @@ public class ChatHub : Hub
             at = DateTime.UtcNow,
         });
         await _redis.LeaveRoomPresenceAsync(TheaterPresenceSlug(roomName), targetUserId);
+
+        // Make it stick: they can't rejoin with the same link, and their
+        // camera/mic leaves the room now (not only if their page obeys the
+        // KickedFromTheater message).
+        await _redis.SetStringAsync(Theater.BanKey(roomName, targetUserId), "1", Theater.MaxLifetime);
+        try
+        {
+            using var scope = _scopeFactory.CreateScope();
+            await scope.ServiceProvider
+                .GetRequiredService<ChatVerse.Infrastructure.Services.LiveKit.LiveKitService>()
+                .RemoveParticipantAsync(roomName, targetUserId);
+        }
+        catch (Exception ex) { _logger.LogWarning(ex, "Theater LiveKit remove failed for {Room}", roomName); }
+    }
+
+    /// <summary>Is THIS connection inside the theater (joined, not removed)?
+    /// Changing the video, play/pause and the participant list are for
+    /// people in the room — anyone who knew a room name used to be able to
+    /// push any URL into everyone's player.</summary>
+    private async Task<bool> InTheaterAsync(string roomName)
+    {
+        if (await _redis.GetStringAsync(TheaterConnRoomKey(Context.ConnectionId)) != roomName) return false;
+        var me = Context.UserIdentifier ?? "";
+        return !await _redis.KeyExistsAsync(Theater.BanKey(roomName, me));
     }
 
     /// <summary>
@@ -1058,6 +1115,7 @@ public class ChatHub : Hub
     public async Task GetTheaterParticipants(string roomName)
     {
         if (string.IsNullOrWhiteSpace(roomName)) return;
+        if (!await InTheaterAsync(roomName)) return;
         var participantIds = await _redis.GetRoomPresenceMembersAsync(TheaterPresenceSlug(roomName));
         var creator = await GetTheaterCreatorAsync(roomName);
         await Clients.Caller.SendAsync("TheaterParticipants", new
@@ -1072,6 +1130,9 @@ public class ChatHub : Hub
 
     private async Task<(string userId, string username)> GetTheaterCreatorAsync(string roomName)
     {
+        // The creation record wins; the old first-joiner cache is a fallback.
+        var fromMeta = Theater.CreatorFromMeta(await _redis.GetStringAsync(Theater.MetaKey(roomName)));
+        if (!string.IsNullOrEmpty(fromMeta.userId)) return fromMeta;
         var raw = await _redis.GetStringAsync(TheaterCreatorCacheKey(roomName));
         if (string.IsNullOrWhiteSpace(raw)) return ("", "");
         var parts = raw.Split('|', 2);
@@ -1095,12 +1156,15 @@ public class ChatHub : Hub
     {
         if (string.IsNullOrWhiteSpace(roomName)) return;
 
-        var normalisedMode = (mode ?? "").Trim().ToLowerInvariant();
-        if (normalisedMode != TheaterModeCobrowse && normalisedMode != TheaterModeScreenShare) return;
+        if (!await InTheaterAsync(roomName)) return;
 
-        // URL only matters in co-browse mode; trim it down in screen-share.
+        var normalisedMode = (mode ?? "").Trim().ToLowerInvariant();
+        if (normalisedMode != TheaterModeCobrowse && normalisedMode != TheaterModeScreenShare
+            && normalisedMode != TheaterModeOtt) return;
+
+        // URL matters in co-browse and OTT modes; dropped in screen-share.
         string? normalisedUrl = null;
-        if (normalisedMode == TheaterModeCobrowse && !string.IsNullOrWhiteSpace(url))
+        if (normalisedMode != TheaterModeScreenShare && !string.IsNullOrWhiteSpace(url))
         {
             if (url.Length > 2048) return;
             if (!url.StartsWith("http://", StringComparison.OrdinalIgnoreCase) &&
@@ -1165,6 +1229,7 @@ public class ChatHub : Hub
 
         var act = action.Trim().ToLowerInvariant();
         if (act != "play" && act != "pause" && act != "seek" && act != "sync") return;
+        if (!await InTheaterAsync(roomName)) return;
 
         // Clamp absurd positions — Web Speech / YT API sometimes return
         // NaN or huge values during state transitions.

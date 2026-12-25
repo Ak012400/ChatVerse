@@ -37,9 +37,12 @@ public class UserStateService
         var cached = await _redis.GetTrustScoreCacheAsync(id);
         if (cached.HasValue) return cached.Value;
 
-        var (score, verified) = await SafeLoadAsync(userId);
-        await _redis.SetTrustScoreCacheAsync(id, score);
-        await _redis.SetAgeVerifiedCacheAsync(id, verified);
+        var (score, verified, ok) = await SafeLoadAsync(userId);
+        if (ok)
+        {
+            await _redis.SetTrustScoreCacheAsync(id, score);
+            await _redis.SetAgeVerifiedCacheAsync(id, verified);
+        }
         return score;
     }
 
@@ -49,9 +52,12 @@ public class UserStateService
         var cached = await _redis.GetAgeVerifiedCacheAsync(id);
         if (cached.HasValue) return cached.Value;
 
-        var (score, verified) = await SafeLoadAsync(userId);
-        await _redis.SetTrustScoreCacheAsync(id, score);
-        await _redis.SetAgeVerifiedCacheAsync(id, verified);
+        var (score, verified, ok) = await SafeLoadAsync(userId);
+        if (ok)
+        {
+            await _redis.SetTrustScoreCacheAsync(id, score);
+            await _redis.SetAgeVerifiedCacheAsync(id, verified);
+        }
         return verified;
     }
 
@@ -63,17 +69,22 @@ public class UserStateService
     public Task InvalidateAsync(Guid userId)
         => _redis.InvalidateUserStateAsync(userId.ToString());
 
-    private async Task<(short, bool)> SafeLoadAsync(Guid userId)
+    private async Task<(short score, bool verified, bool ok)> SafeLoadAsync(Guid userId)
     {
         try
         {
-            return await _postgres.GetUserStateAsync(userId);
+            var (score, verified) = await _postgres.GetUserStateAsync(userId);
+            return (score, verified, true);
         }
         catch (Exception ex)
         {
-            // Fail closed — never grant elevated trust on DB failure.
-            _logger.LogWarning(ex, "UserState load failed for {UserId} — defaulting", userId);
-            return ((short)50, false);
+            // Fail closed — never grant elevated trust on DB failure. This
+            // used to return 50, which is ABOVE every trust gate (theater,
+            // group calls), and cached it for the TTL — so a DB blip let
+            // low-trust accounts through. Now: the "new account" band, and
+            // nothing is cached, so the next request tries the DB again.
+            _logger.LogWarning(ex, "UserState load failed for {UserId} — defaulting to low trust", userId);
+            return ((short)ChatVerse.Domain.Constants.TrustBands.NewMax, false, false);
         }
     }
 }

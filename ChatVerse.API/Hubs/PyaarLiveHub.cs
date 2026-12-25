@@ -162,6 +162,9 @@ public class PyaarLiveHub : Hub
         // free to mass-create). The page is registered-only; enforce it here.
         if (JwtService.GetIsGuest(Context.User!))
             throw new HubException("Sign up to join PYAAR LIVE.");
+        await Context.GetHttpContext()!.RequestServices
+            .GetRequiredService<ChatVerse.API.Moderation.DatingAgeGate>()
+            .EnsureAllowedAsync(Context.User!, "PYAAR LIVE");
 
         var meId = JwtService.GetUserId(Context.User!).ToString();
         var target = NextSaturdayEightPmIst(DateTime.UtcNow);
