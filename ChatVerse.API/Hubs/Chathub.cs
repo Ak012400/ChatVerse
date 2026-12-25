@@ -1210,6 +1210,21 @@ public class ChatHub : Hub
             return;
         }
 
+        // Direct calls only ring people you're CONNECTED with (unless they
+        // chose "calls from: everyone"). Random 1-on-1 / group matching
+        // don't come through here and stay open to all.
+        var targetPrefs = await _mongo.GetUserPrefsAsync(targetUserId);
+        if (targetPrefs.CallsFrom != "everyone" && !await _mongo.AreConnectedAsync(callerId, targetUserId))
+        {
+            await Clients.Caller.SendAsync("CallError", new
+            {
+                inviteId = (string?)null,
+                targetUserId,
+                reason = "not_connected",
+            });
+            return;
+        }
+
         // Per-invite handle so accept/decline reference the same call.
         var inviteId = Guid.NewGuid().ToString("N")[..12];
         var roomName = $"dc-{inviteId}";

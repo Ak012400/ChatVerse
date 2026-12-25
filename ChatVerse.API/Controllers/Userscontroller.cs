@@ -227,6 +227,8 @@ public class UsersController : ControllerBase
             return BadRequest(ApiResponse.Fail("Invalid user id"));
 
         await _mongo.BlockUserAsync(meId, userId, req?.Reason);
+        // Blocking also ends any connection / pending request between you.
+        await _mongo.DeleteConnectionAsync(meId, userId);
         _logger.LogInformation("User {Me} blocked {Other}", meId, userId);
         return Ok(ApiResponse.Ok("Blocked"));
     }
