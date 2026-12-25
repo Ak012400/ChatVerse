@@ -16,6 +16,11 @@ try
 {
     var builder = WebApplication.CreateBuilder(args);
 
+    // HttpClient logs every outgoing request URL at Information level. Some
+    // providers take secrets in the URL, which put API keys in plain text in
+    // the server logs — keep only its warnings and errors.
+    builder.Logging.AddFilter("System.Net.Http.HttpClient", LogLevel.Warning);
+
     // ── Render / container PORT binding ───────────────────────────
     // Render injects a dynamic PORT env var and expects the app to
     // listen on http://0.0.0.0:$PORT. Locally we fall back to the

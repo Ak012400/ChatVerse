@@ -53,6 +53,10 @@ public sealed class LudoSession : IGameSession
     private readonly ConcurrentQueue<GameEvent> _pendingEvents = new();
 
     public const int TurnSeconds = 30;
+    /// <summary>Miss this many turns in a row (no roll/move before the
+    /// timer runs out) and you're out of the game — your tokens leave the
+    /// board, so the others aren't left waiting on someone who's gone.</summary>
+    public const int MaxMissedTurns = 3;
     private const int FinishedStep = 56;
     private const int LastTrackStep = 50;
 
@@ -344,6 +348,7 @@ public sealed class LudoSession : IGameSession
             _state.SixStreak = 0;
             _state.LastRoll = null;
             _state.WinnerUserId = null;
+            _state.MissedTurns = new();
             _state.TurnDeadlineUtc = DateTime.UtcNow.AddSeconds(TurnSeconds);
 
             await PersistStateUnsafeAsync();
@@ -372,6 +377,9 @@ public sealed class LudoSession : IGameSession
                 return new ActionResult(false, "Only seated players can play.");
             if (_state.CurrentTurn != seat.Color)
                 return new ActionResult(false, "Not your turn.");
+
+            // They're here and playing — the missed-turn count starts over.
+            _state.MissedTurns.Remove(seat.Color);
 
             LudoMoveSubmit? submit = null;
             try { submit = payload.Deserialize<LudoMoveSubmit>(JsonOpts); }
@@ -564,16 +572,126 @@ public sealed class LudoSession : IGameSession
             if (_state.Status != GameStatus.Playing) return false;
             if (_state.TurnDeadlineUtc is null) return false;
             if (nowUtc < _state.TurnDeadlineUtc.Value) return false;
+            if (_state.CurrentTurn is not LudoColor color) return false;
 
-            var skipped = _state.CurrentTurn;
+            // Time's up for this turn.
+            var missed = (_state.MissedTurns.TryGetValue(color, out var m) ? m : 0) + 1;
+            _state.MissedTurns[color] = missed;
+
+            // ① Three in a row → out of the game.
+            if (missed >= MaxMissedTurns)
+            {
+                await RemoveSeatUnsafeAsync(color);
+                return true;
+            }
+
+            // ② Already rolled and a token can move → play it for them
+            //    instead of throwing the roll away (same as the big Ludo
+            //    apps). The normal rules follow: a 6 or a capture still
+            //    gives the extra roll.
+            if (_state.PendingRoll is int roll)
+            {
+                var legal = LegalTokenIndexesUnsafe(color, roll);
+                if (legal.Count > 0)
+                {
+                    _pendingEvents.Enqueue(new LudoTurnSkippedEvent(color, missed, MaxMissedTurns, AutoMoved: true));
+                    await MoveUnsafeAsync(color, PickAutoMoveUnsafe(color, roll, legal));
+                    return true;
+                }
+            }
+
+            // ③ Otherwise the turn passes to the next player.
             AdvanceTurnUnsafe();
             await PersistStateUnsafeAsync();
-            if (skipped is not null)
-                _pendingEvents.Enqueue(new LudoTurnSkippedEvent(skipped.Value));
+            _pendingEvents.Enqueue(new LudoTurnSkippedEvent(color, missed, MaxMissedTurns, AutoMoved: false));
             _pendingEvents.Enqueue(new LudoStateEvent(BuildLudoSnapshotUnsafe()));
             return true;
         }
         finally { _lock.Release(); }
+    }
+
+    /// <summary>The move a sensible player would make on a timeout: finish
+    /// a token, else capture, else bring a token out, else push the
+    /// leader. Caller holds _lock.</summary>
+    private int PickAutoMoveUnsafe(LudoColor color, int roll, List<int> legal)
+    {
+        var tokens = _state.Tokens[color];
+        int Score(int i)
+        {
+            var s = tokens[i];
+            if (s == -1) return 300;
+            var next = s + roll;
+            if (next == FinishedStep) return 500;
+            if (next <= LastTrackStep && WouldCaptureUnsafe(color, next)) return 400;
+            return 100 + s;
+        }
+        return legal.OrderByDescending(Score).First();
+    }
+
+    private bool WouldCaptureUnsafe(LudoColor mover, int moverSteps)
+    {
+        var absolute = (StartSquare[mover] + moverSteps) % 52;
+        if (SafeSquares.Contains(absolute)) return false;
+        foreach (var (color, tokens) in _state.Tokens)
+        {
+            if (color == mover) continue;
+            foreach (var t in tokens)
+                if (t is >= 0 and <= LastTrackStep && (StartSquare[color] + t) % 52 == absolute)
+                    return true;
+        }
+        return false;
+    }
+
+    /// <summary>Take a player who kept missing turns out of the game: seat
+    /// and tokens leave the board. If one player is left, they win.
+    /// Caller holds _lock.</summary>
+    private async Task RemoveSeatUnsafeAsync(LudoColor color)
+    {
+        var seat = _state.Seats.FirstOrDefault(s => s.Color == color);
+        if (seat is null) return;
+
+        // Next player after the removed colour, in turn order.
+        LudoColor? next = null;
+        var others = _state.Seats.Where(s => s.Color != color).Select(s => s.Color).ToHashSet();
+        var start = Array.IndexOf(TurnOrder, color);
+        for (var k = 1; k <= TurnOrder.Length && next is null; k++)
+        {
+            var c = TurnOrder[(start + k) % TurnOrder.Length];
+            if (others.Contains(c)) next = c;
+        }
+
+        _state.Seats.Remove(seat);
+        _state.Tokens.Remove(color);
+        _state.MissedTurns.Remove(color);
+        var p = _state.Participants.FirstOrDefault(x => x.UserId == seat.UserId);
+        if (p is not null) p.Role = GameRole.Spectator;
+        _pendingEvents.Enqueue(new LudoPlayerRemovedEvent(color, seat.Username, MaxMissedTurns));
+
+        if (_state.Seats.Count <= 1)
+        {
+            var winner = _state.Seats.FirstOrDefault();
+            _state.Status = GameStatus.Ended;
+            _state.WinnerUserId = winner?.UserId;
+            _state.CurrentTurn = null;
+            _state.PendingRoll = null;
+            _state.TurnDeadlineUtc = null;
+            await PersistStateUnsafeAsync();
+            _pendingEvents.Enqueue(new LudoStateEvent(BuildLudoSnapshotUnsafe()));
+            _pendingEvents.Enqueue(new GameEndedEvent(
+                BuildScoreboardUnsafe(),
+                winner is null ? "Game over — everyone timed out." : $"{winner.Username} wins! 🏆 (the others timed out)"));
+            return;
+        }
+
+        if (_state.CurrentTurn == color)
+        {
+            _state.CurrentTurn = next;
+            _state.SixStreak = 0;
+            _state.PendingRoll = null;
+            _state.TurnDeadlineUtc = DateTime.UtcNow.AddSeconds(TurnSeconds);
+        }
+        await PersistStateUnsafeAsync();
+        _pendingEvents.Enqueue(new LudoStateEvent(BuildLudoSnapshotUnsafe()));
     }
 
     // ───────────────────────────────────────────────────────────────
@@ -750,6 +868,8 @@ public sealed class LudoSession : IGameSession
         public List<GameChatMessage> ChatTail { get; set; } = new();
         public List<string> SeatRequests { get; set; } = new();
         public string? WinnerUserId { get; set; }
+        /// <summary>Turns missed in a row, per colour (cleared when they act).</summary>
+        public Dictionary<LudoColor, int> MissedTurns { get; set; } = new();
     }
 
     public sealed class LudoSeat
@@ -805,4 +925,9 @@ public sealed record LudoStateEvent(LudoStateSnapshot Snapshot) : GameEvent;
 public sealed record LudoDiceRolledEvent(
     LudoColor Color, int Value, bool Forfeited) : GameEvent;
 
-public sealed record LudoTurnSkippedEvent(LudoColor Color) : GameEvent;
+/// <summary>A turn ran out. AutoMoved = the roll was already made and the
+/// server played a token for them; otherwise the turn simply passed.</summary>
+public sealed record LudoTurnSkippedEvent(LudoColor Color, int Missed, int MaxMissed, bool AutoMoved) : GameEvent;
+
+/// <summary>A player missed MaxMissed turns in a row and left the game.</summary>
+public sealed record LudoPlayerRemovedEvent(LudoColor Color, string Username, int MaxMissed) : GameEvent;

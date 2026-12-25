@@ -463,6 +463,11 @@ public class RedisService
     public async Task EnqueueForChatMatchAsync(string userId)
         => await _db.ListRightPushAsync(RedisKeys.ChatMatchQueue, userId);
 
+    /// <summary>Put someone back at the FRONT of the match queue (they were
+    /// popped but couldn't be paired with this caller — keep their place).</summary>
+    public async Task RequeueFrontForChatMatchAsync(string userId)
+        => await _db.ListLeftPushAsync(RedisKeys.ChatMatchQueue, userId);
+
     public async Task<string?> DequeueForChatMatchAsync()
     {
         var val = await _db.ListLeftPopAsync(RedisKeys.ChatMatchQueue);

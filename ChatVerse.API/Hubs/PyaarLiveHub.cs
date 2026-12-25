@@ -128,6 +128,13 @@ public class PyaarLiveHub : Hub
             // Walk every couple in the show, remove me from anywhere I
             // was watching. Cheap because show has at most 10 couples.
             var couples = await _mongo.GetCouplesForShowAsync(active.Id!);
+            // A couple member who vanished while live goes off air.
+            var myCouple = couples.FirstOrDefault(c => c.UserAId == meId || c.UserBId == meId);
+            if (myCouple is not null && await Db.SetContainsAsync(CoupleLiveKey(myCouple.Id!), meId))
+            {
+                try { await SetMemberLiveAsync(active, myCouple, meId, false); }
+                catch (Exception ex) { _logger.LogWarning(ex, "PYAAR LIVE off-air on disconnect failed"); }
+            }
             foreach (var c in couples)
             {
                 var removed = await Db.SortedSetRemoveAsync(CoupleSpectatorsKey(c.Id!), meId);
@@ -325,7 +332,53 @@ public class PyaarLiveHub : Hub
             throw new HubException("That couple has been eliminated.");
 
         await _mongo.CastPyaarVoteAsync(active.Id!, meId, coupleId);
+
+        // Everyone watching (and the couples themselves) get the new tally
+        // right away. Before, only the voter saw counts change — every
+        // other leaderboard and the couples' own vote count stayed stale
+        // until a reload.
+        var fresh = await _mongo.GetCouplesForShowAsync(active.Id!);
+        await _hubCtx.Clients.Group(ShowGroup(active.Id!)).SendAsync("VoteCountsChanged", new
+        {
+            showId = active.Id,
+            counts = fresh.Select(c => new { coupleId = c.Id, voteCount = c.VoteCount }).ToList(),
+        });
+        foreach (var c in fresh)
+        {
+            // Couple members aren't always in the show group (they never
+            // open the spectator grid) — tell them their own count directly.
+            await _hubCtx.Clients.Users(new[] { c.UserAId, c.UserBId }).SendAsync("MyCoupleVotes", new
+            {
+                coupleId = c.Id,
+                voteCount = c.VoteCount,
+            });
+        }
         return await BuildShowDtoAsync(active, meId);
+    }
+
+    // ─── "On air" bookkeeping ──────────────────────────────────
+    //  A couple is on air while AT LEAST ONE of its members is live. Who is
+    //  live lives in a Redis set, so a member who closes the tab (no
+    //  "End live" click) is taken off air by OnDisconnectedAsync instead of
+    //  leaving spectators staring at a silent "on air" stage.
+
+    private static string CoupleLiveKey(string coupleId) => $"pyaar:c:{coupleId}:live";
+
+    private async Task SetMemberLiveAsync(PyaarShow show, PyaarCouple couple, string userId, bool live)
+    {
+        if (live) await Db.SetAddAsync(CoupleLiveKey(couple.Id!), userId);
+        else await Db.SetRemoveAsync(CoupleLiveKey(couple.Id!), userId);
+        await Db.KeyExpireAsync(CoupleLiveKey(couple.Id!), TimeSpan.FromHours(6));
+        var onAir = await Db.SetLengthAsync(CoupleLiveKey(couple.Id!)) > 0;
+        if (onAir == couple.VideoActive) return;
+        var livekitRoom = onAir ? CoupleMediaRoom(show.Id!, couple.Id!) : null;
+        await _mongo.SetPyaarCoupleVideoActiveAsync(couple.Id!, onAir, livekitRoom);
+        await _hubCtx.Clients.Group(ShowGroup(show.Id!)).SendAsync("CoupleVideoStateChanged", new
+        {
+            coupleId = couple.Id,
+            videoActive = onAir,
+            livekitRoomName = livekitRoom,
+        });
     }
 
     // ─── History ───────────────────────────────────────────────
@@ -538,20 +591,14 @@ public class PyaarLiveHub : Hub
             ?? throw new HubException("No live show right now.");
         var couple = await _mongo.GetMyCoupleAsync(show.Id!, meId)
             ?? throw new HubException("You're not in a couple this show.");
-        if (couple.EliminatedAt is not null)
-            throw new HubException("Eliminated couples can't toggle video.");
+        // Going live needs a couple still in the show; going OFF air is
+        // always allowed (an eliminated couple used to be stuck "on air").
+        if (active && couple.EliminatedAt is not null)
+            throw new HubException("Eliminated couples can't go live.");
 
-        var livekitRoom = active ? CoupleMediaRoom(show.Id!, couple.Id!) : null;
-        await _mongo.SetPyaarCoupleVideoActiveAsync(couple.Id!, active, livekitRoom);
-
-        await _hubCtx.Clients.Group(ShowGroup(show.Id!))
-            .SendAsync("CoupleVideoStateChanged", new
-            {
-                coupleId    = couple.Id,
-                videoActive = active,
-                livekitRoomName = livekitRoom,
-            });
-        return new { ok = true, videoActive = active, livekitRoomName = livekitRoom };
+        await SetMemberLiveAsync(show, couple, meId, active);
+        var fresh = await _mongo.GetCoupleByIdAsync(couple.Id!);
+        return new { ok = true, videoActive = active, coupleOnAir = fresh?.VideoActive ?? active, livekitRoomName = fresh?.LiveKitRoomName };
     }
 
     /// <summary>LiveKit credentials for a couple's live audio/video stage.

@@ -230,7 +230,22 @@ public sealed class GameTickerService : BackgroundService
                 break;
             case LudoTurnSkippedEvent lt:
                 await _hub.Clients.Group(group).SendAsync(
-                    "LudoTurnSkipped", new { color = lt.Color.ToString() }, ct);
+                    "LudoTurnSkipped", new
+                    {
+                        color     = lt.Color.ToString(),
+                        missed    = lt.Missed,
+                        maxMissed = lt.MaxMissed,
+                        autoMoved = lt.AutoMoved,
+                    }, ct);
+                break;
+            case LudoPlayerRemovedEvent lr:
+                await _hub.Clients.Group(group).SendAsync(
+                    "LudoPlayerRemoved", new
+                    {
+                        color     = lr.Color.ToString(),
+                        username  = lr.Username,
+                        maxMissed = lr.MaxMissed,
+                    }, ct);
                 break;
 
             // ─── Jokes-mode events ─────────────────────────────────────

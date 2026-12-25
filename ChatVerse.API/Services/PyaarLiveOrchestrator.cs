@@ -314,6 +314,7 @@ public sealed class PyaarLiveOrchestrator : BackgroundService
         {
             await mongo.EliminatePyaarCouplesAsync(kicked, 2);
             await mongo.SetPyaarShowEliminationAsync(show.Id!, kicked);
+            await TakeOffAirAsync(mongo, show, ranked.Where(c => kicked.Contains(c.Id!)).ToList(), ct);
         }
         if (kicked.Count == 0) return; // tiny show — nobody to eliminate
         await _hub.Clients.All.SendAsync("EliminationAnnounced", new
@@ -321,6 +322,39 @@ public sealed class PyaarLiveOrchestrator : BackgroundService
             showId             = show.Id,
             eliminatedCoupleIds = kicked,
         }, ct);
+    }
+
+    /// <summary>Eliminated (or finished) couples leave the air: flag off,
+    /// "who is live" set cleared, and both members' publish right revoked
+    /// in their LiveKit room. Before, an eliminated couple stayed "on air"
+    /// — and their mic kept working on the token they already had.</summary>
+    private async Task TakeOffAirAsync(MongoService mongo, PyaarShow show, List<PyaarCouple> couples, CancellationToken ct)
+    {
+        using var scope = _scopeFactory.CreateScope();
+        var redis = scope.ServiceProvider.GetRequiredService<StackExchange.Redis.IConnectionMultiplexer>();
+        var liveKit = scope.ServiceProvider.GetRequiredService<ChatVerse.Infrastructure.Services.LiveKit.LiveKitService>();
+        foreach (var c in couples)
+        {
+            try
+            {
+                await redis.GetDatabase().KeyDeleteAsync($"pyaar:c:{c.Id}:live");
+                var room = $"pyaar-{show.Id}-{c.Id}";
+                await liveKit.SetCanPublishAsync(room, c.UserAId, false);
+                await liveKit.SetCanPublishAsync(room, c.UserBId, false);
+                if (!c.VideoActive) continue;
+                await mongo.SetPyaarCoupleVideoActiveAsync(c.Id!, false, null);
+                await _hub.Clients.All.SendAsync("CoupleVideoStateChanged", new
+                {
+                    coupleId = c.Id,
+                    videoActive = false,
+                    livekitRoomName = (string?)null,
+                }, ct);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "PYAAR LIVE: taking couple {CoupleId} off air failed", c.Id);
+            }
+        }
     }
 
     private async Task CompleteShowAsync(MongoService mongo, PyaarShow show, CancellationToken ct)
@@ -335,6 +369,8 @@ public sealed class PyaarLiveOrchestrator : BackgroundService
             .ToList();
         await mongo.SetPyaarShowWinnersAsync(show.Id!, contenders.Select(c => c.Id!).ToList());
         await mongo.SetPyaarCoupleRanksAsync(contenders.Select((c, i) => (c.Id!, i + 1)));
+        // Show over → everyone off air.
+        await TakeOffAirAsync(mongo, show, couples.Where(c => c.EliminatedAt is null).ToList(), ct);
         // (status → "completed" was already claimed in AdvanceShowAsync)
 
         await _hub.Clients.All.SendAsync("ShowEnded", new

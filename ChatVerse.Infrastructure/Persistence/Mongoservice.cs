@@ -995,6 +995,18 @@ public partial class MongoService
             .AnyAsync();
     }
 
+    /// <summary>Everyone with a block either way with this user — the
+    /// people they blocked plus the people who blocked them.</summary>
+    public async Task<HashSet<string>> GetBlockedEitherWayIdsAsync(string userId)
+    {
+        var rows = await UserBlocks
+            .Find(b => b.BlockerId == userId || b.BlockedId == userId)
+            .Project(b => new { b.BlockerId, b.BlockedId })
+            .Limit(2000)
+            .ToListAsync();
+        return rows.Select(r => r.BlockerId == userId ? r.BlockedId : r.BlockerId).ToHashSet();
+    }
+
     /// <summary>List of users the caller has blocked. Newest first.</summary>
     public async Task<List<UserBlock>> GetBlocksByMeAsync(string myUserId, int limit = 100)
     {
@@ -1375,9 +1387,15 @@ public partial class MongoService
     public async Task<List<Persona>> GetRandomTodayPersonasAsync(
         string excludeUserId, string dateUtc, int limit = 10)
     {
+        // Masks hide who you're talking to, so a block has to be applied
+        // here: neither side of a block should be dealt the other's mask.
+        var hidden = await GetBlockedEitherWayIdsAsync(excludeUserId);
+        hidden.Add(excludeUserId);
         return await Personas
             .Aggregate()
-            .Match(p => p.Date == dateUtc && p.UserId != excludeUserId)
+            .Match(Builders<Persona>.Filter.And(
+                Builders<Persona>.Filter.Eq(p => p.Date, dateUtc),
+                Builders<Persona>.Filter.Nin(p => p.UserId, hidden)))
             .AppendStage<Persona>(new BsonDocument("$sample", new BsonDocument("size", limit)))
             .ToListAsync();
     }
@@ -1672,7 +1690,16 @@ public partial class MongoService
             updates.Add(updateBuilder.Inc(c => c.TotalReactions, delta));
 
         var combined = updateBuilder.Combine(updates);
-        var filter = Builders<Confession>.Filter.Eq(c => c.Id, confessionId);
+
+        // Guard the write on the state we read, so two quick taps can't both
+        // act on "no reaction yet" (that put one person under two emojis and
+        // counted them twice toward the daily top spot). If the state moved,
+        // the write does nothing and the fresh state is returned.
+        var fb = Builders<Confession>.Filter;
+        var guard = currentEmoji is null
+            ? fb.And(ConfessionAllowedEmojis.Select(e => fb.Ne<string>(PathFor(e), userId)))
+            : fb.AnyEq<string>(PathFor(currentEmoji), userId);
+        var filter = fb.And(fb.Eq(c => c.Id, confessionId), guard);
 
         await Confessions.UpdateOneAsync(filter, combined);
         return await GetConfessionByIdAsync(confessionId);
@@ -1962,7 +1989,16 @@ public partial class MongoService
                                             .Set(d => d.UserBDecidedAt, DateTime.UtcNow));
 
         var filter = Builders<GhostDate>.Filter.Eq(d => d.Id, dateId);
-        await GhostDates.UpdateOneAsync(filter, update);
+        // Only if MY decision is still empty and nothing is resolved — the
+        // checks above read a snapshot, so a quick double-tap (Reveal then
+        // Pass) could otherwise overwrite the first answer.
+        var firstAnswer = Builders<GhostDate>.Filter.And(
+            filter,
+            Builders<GhostDate>.Filter.Eq(d => d.Outcome, (string?)null),
+            isA
+                ? Builders<GhostDate>.Filter.Eq(d => d.UserARevealedAfter, (bool?)null)
+                : Builders<GhostDate>.Filter.Eq(d => d.UserBRevealedAfter, (bool?)null));
+        await GhostDates.UpdateOneAsync(firstAnswer, update);
 
         // Re-read fresh, then resolve outcome if both sides in.
         var fresh = await GetGhostDateByIdAsync(dateId);
@@ -1987,9 +2023,19 @@ public partial class MongoService
                     d => d.NextEligibleMatchAt,
                     fresh.ScheduledFor.AddDays(GhostDateRepairCooldownDays));
             }
-            await GhostDates.UpdateOneAsync(filter, outcomeUpdate);
-            fresh.Outcome   = outcome;
-            fresh.OutcomeAt = DateTime.UtcNow;
+            // Both sides answering at the same moment both get here — only
+            // the first write sets the outcome; the other re-reads it.
+            var stillOpen = Builders<GhostDate>.Filter.And(filter, Builders<GhostDate>.Filter.Eq(d => d.Outcome, (string?)null));
+            var res = await GhostDates.UpdateOneAsync(stillOpen, outcomeUpdate);
+            if (res.ModifiedCount == 1)
+            {
+                fresh.Outcome   = outcome;
+                fresh.OutcomeAt = DateTime.UtcNow;
+            }
+            else
+            {
+                fresh = await GetGhostDateByIdAsync(dateId) ?? fresh;
+            }
         }
         return fresh;
     }
@@ -2245,21 +2291,19 @@ public partial class MongoService
             || voterUserId == triangle.UserCId)
             return triangle;
 
-        // Find the voter's current pick (if any) to retract.
-        string? prev = null;
-        foreach (var (k, list) in triangle.VotesByPair)
-        {
-            if (list.Contains(voterUserId)) { prev = k; break; }
-        }
-        if (prev == pairKey) return triangle;       // no-op re-vote same pair
-
+        // One atomic write: take the voter out of every OTHER pair and add
+        // them to this one. The old read-then-write let two quick taps on
+        // different pairs both see "no previous vote" and count twice.
         var updateBuilder = Builders<LoveTriangle>.Update;
         var updates = new List<UpdateDefinition<LoveTriangle>>();
-        if (prev is not null)
-            updates.Add(updateBuilder.Pull<string>($"votesByPair.{prev}", voterUserId));
+        foreach (var other in LoveTrianglePairKeys)
+            if (other != pairKey)
+                updates.Add(updateBuilder.Pull<string>($"votesByPair.{other}", voterUserId));
         updates.Add(updateBuilder.AddToSet<string>($"votesByPair.{pairKey}", voterUserId));
         await LoveTriangles.UpdateOneAsync(
-            Builders<LoveTriangle>.Filter.Eq(t => t.Id, triangleId),
+            Builders<LoveTriangle>.Filter.And(
+                Builders<LoveTriangle>.Filter.Eq(t => t.Id, triangleId),
+                Builders<LoveTriangle>.Filter.Eq(t => t.Status, "voting")),
             updateBuilder.Combine(updates));
 
         return await GetLoveTriangleByIdAsync(triangleId);
@@ -2940,6 +2984,22 @@ public partial class MongoService
             .SortByDescending(r => r.CreatedAt)
             .Limit(limit)
             .ToListAsync();
+
+    /// <summary>End live rooms that have sat EMPTY for a long time (the host
+    /// left without pressing End). They used to stay "LIVE · 0" in Discover
+    /// forever. Returns how many were closed.</summary>
+    public async Task<long> EndStaleLiveMehfilRoomsAsync(TimeSpan olderThan)
+    {
+        var cutoff = DateTime.UtcNow - olderThan;
+        var f = Builders<MehfilRoom>.Filter;
+        var filter = f.And(
+            f.Eq(r => r.Status, "live"),
+            f.Lte(r => r.CurrentAudienceCount, 0),
+            f.Lt(r => r.StartedAt, cutoff));
+        var res = await MehfilRooms.UpdateManyAsync(filter,
+            Builders<MehfilRoom>.Update.Set(r => r.Status, "ended").Set(r => r.EndedAt, DateTime.UtcNow));
+        return res.ModifiedCount;
+    }
 
     public async Task UpdateMehfilRoomStatusAsync(string roomId, string status, bool setStartedAt = false, bool setEndedAt = false)
     {

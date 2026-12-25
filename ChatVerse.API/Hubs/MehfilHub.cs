@@ -131,6 +131,10 @@ public class MehfilHub : Hub
     public async Task<object> Discover(string filter, string? template = null)
     {
         // filter: "live" | "upcoming" | "template" | "all"
+        // Close rooms left empty for hours (host walked away without
+        // "End") so Discover doesn't list dead "LIVE · 0" rooms forever.
+        try { await _mongo.EndStaleLiveMehfilRoomsAsync(TimeSpan.FromHours(3)); }
+        catch (Exception ex) { _logger.LogWarning(ex, "Stale Mehfil sweep failed"); }
         IReadOnlyList<MehfilRoom> rooms = filter switch
         {
             "live"     => await _mongo.GetLiveMehfilRoomsAsync(),
@@ -163,6 +167,15 @@ public class MehfilHub : Hub
             ? await _mongo.GetMehfilLiveAttendeesAsync(room.Id!)
             : new List<MehfilAttendance>();
         var tips = await _mongo.GetMehfilRoomTipsAsync(room.Id!);
+
+        // Whoever has the room open hears what happens in it — new messages,
+        // tips, "it's live now", "it ended". Only JoinRoom put a connection
+        // in the group before, so the host, anyone who hadn't pressed Join,
+        // and people waiting on a scheduled room got nothing live (and the
+        // "is live" ping could never reach anyone). Being counted in the
+        // audience still needs JoinRoom; UnwatchRoom undoes this.
+        await Groups.AddToGroupAsync(Context.ConnectionId, RoomGroup(room.Id!));
+
         return new
         {
             room      = ToCardDto(room),
@@ -396,6 +409,16 @@ public class MehfilHub : Hub
         return ToCardDto(fresh!);
     }
 
+    /// <summary>Closing a room you only looked at (never joined): stop its
+    /// live events reaching this tab. A joined room is left via LeaveRoom.</summary>
+    public async Task<object> UnwatchRoom(string roomId)
+    {
+        if (ConnectionRooms.TryGetValue(Context.ConnectionId, out var inRooms) && inRooms.ContainsKey(roomId))
+            return new { ok = true };
+        await Groups.RemoveFromGroupAsync(Context.ConnectionId, RoomGroup(roomId));
+        return new { ok = true };
+    }
+
     public async Task<object> LeaveRoom(string roomId)
     {
         var meId = JwtService.GetUserId(Context.User!).ToString();
@@ -441,7 +464,12 @@ public class MehfilHub : Hub
             Content        = content.Trim(),
         };
         var saved = await _mongo.InsertMehfilMessageAsync(msg);
-        await _hubCtx.Clients.Group(RoomGroup(roomId)).SendAsync("RoomMessage", ToMessageDto(saved, meId));
+        // You're talking in the room, so you hear the replies too.
+        await Groups.AddToGroupAsync(Context.ConnectionId, RoomGroup(roomId));
+        // Broadcast a viewer-neutral copy (each client works out "mine" from
+        // senderUserId). It used to carry the SENDER's view, so everyone saw
+        // other people's new messages as their own until they reloaded.
+        await _hubCtx.Clients.Group(RoomGroup(roomId)).SendAsync("RoomMessage", ToMessageDto(saved, ""));
         return ToMessageDto(saved, meId);
     }
 
@@ -521,6 +549,8 @@ public class MehfilHub : Hub
     private static object ToMessageDto(MehfilMessage m, string viewerId) => new
     {
         id             = m.Id,
+        roomId         = m.RoomId,
+        senderUserId   = m.SenderUserId,
         senderUsername = m.SenderUsername,
         isHost         = m.IsHost,
         mine           = m.SenderUserId == viewerId,

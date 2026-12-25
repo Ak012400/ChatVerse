@@ -562,9 +562,26 @@ public record ChessMovePushed(
     ChessResult Result,
     /// <summary>Reason text when Result != InProgress
     /// (e.g. "Checkmate", "Stalemate", "Resigned").</summary>
-    string? ResultDetail);
+    string? ResultDetail,
+    /// <summary>Both clocks right after this move (null = untimed).</summary>
+    ChessClockDto? Clock = null);
 
-public record ChessMoveSubmit(string San, string Uci, string FenAfter);
+/// <summary>
+/// Chess clock. WhiteMs / BlackMs are each side's time left at
+/// TurnStartedAtUtc; the side to move is still running down from there.
+/// Clients show <c>left − (now − TurnStartedAtUtc)</c> for the side to
+/// move, using ServerNowUtc to cancel out their own clock skew. The
+/// server is the only judge of a flag fall.
+/// </summary>
+public record ChessClockDto(
+    int BaseMinutes,
+    int IncrementSeconds,
+    long WhiteMs,
+    long BlackMs,
+    DateTime? TurnStartedAtUtc,
+    DateTime ServerNowUtc);
+
+public record ChessMoveSubmit(string San, string Uci, string FenAfter, string? Outcome = null);
 
 /// <summary>
 /// Snapshot the client paints from on join / reconnect. Empty
@@ -581,7 +598,10 @@ public record ChessStateSnapshot(
     string? WhitePlayerId,
     string? WhitePlayerName,
     string? BlackPlayerId,
-    string? BlackPlayerName);
+    string? BlackPlayerName,
+    ChessClockDto? Clock = null,
+    /// <summary>Why the game ended ("Checkmate", "Time out", "Stalemate"…).</summary>
+    string? ResultDetail = null);
 
 // ============================================================
 //  JOIN REQUEST FLOW — private rooms gate joiners through the
