@@ -158,6 +158,8 @@ public class LoveTriangleHub : Hub
         if (content.Length > MongoService.LoveTrianglePairMessageMax)
             throw new HubException($"Keep it under {MongoService.LoveTrianglePairMessageMax} chars.");
 
+        if (!MongoService.LoveTrianglePairKeys.Contains(pairKey))
+            throw new HubException("Unknown pair.");
         var t = await _mongo.GetMyActiveLoveTriangleAsync(meId);
         if (t is null) throw new HubException("Your triangle isn't active.");
         if (t.Status != "active") throw new HubException("Chat phase has ended.");
@@ -196,6 +198,14 @@ public class LoveTriangleHub : Hub
     public async Task<object> ToggleShareExcerpt(string messageId)
     {
         var meId = JwtService.GetUserId(Context.User!).ToString();
+        // Only the two people in that pair may put one of its lines on
+        // the public feed. The store-level check only guarded UN-sharing,
+        // so anyone holding a message id could publish a private line.
+        var msg = await _mongo.GetLoveTrianglePairMessageAsync(messageId);
+        var tri = msg is null ? null : await _mongo.GetLoveTriangleByIdAsync(msg.TriangleId);
+        var myRole = tri is null ? "" : MemberRoleOf(tri, meId).ToLowerInvariant();
+        if (msg is null || tri is null || myRole == "" || !msg.PairKey.Contains(myRole))
+            throw new HubException("Message not found.");
         var updated = await _mongo.ToggleLoveTriangleExcerptAsync(messageId, meId);
         if (updated is null) throw new HubException("Message not found.");
 

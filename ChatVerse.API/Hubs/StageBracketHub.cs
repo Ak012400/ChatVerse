@@ -28,17 +28,20 @@ public class StageBracketHub : Hub
     private readonly IHubContext<StageBracketHub> _hubCtx;
     private readonly ILogger<StageBracketHub> _logger;
     private readonly ChatVerse.API.Moderation.EventChatModerator _chatModerator;
+    private readonly StackExchange.Redis.IConnectionMultiplexer _redis;
 
     public StageBracketHub(
         MongoService mongo, LiveKitService liveKit,
         IHubContext<StageBracketHub> hubCtx, ILogger<StageBracketHub> logger,
-        ChatVerse.API.Moderation.EventChatModerator chatModerator)
+        ChatVerse.API.Moderation.EventChatModerator chatModerator,
+        StackExchange.Redis.IConnectionMultiplexer redis)
     {
         _mongo = mongo;
         _liveKit = liveKit;
         _hubCtx = hubCtx;
         _logger = logger;
         _chatModerator = chatModerator;
+        _redis = redis;
     }
 
     // Private rooms whose invite code this CONNECTION already passed.
@@ -570,6 +573,7 @@ public class StageBracketHub : Hub
         var round = await _mongo.GetActiveStageBracketRoundAsync(roomId, ct);
         if (round is null) return;
         await _mongo.UnassignStageBracketSeatAsync(round.Id!, targetUserId, ct);
+        await RevokeMicAsync(round.Id!, targetUserId);
         await _mongo.LogStageBracketHostActionAsync(new StageBracketHostAction
         {
             RoomId = roomId, HostUserId = room.HostUserId, TargetUserId = targetUserId,
@@ -598,7 +602,11 @@ public class StageBracketHub : Hub
         var (room, isHost) = await AuthorizeAsync(roomId, ct);
         RequireHost(isHost);
         var round = await _mongo.GetActiveStageBracketRoundAsync(roomId, ct);
-        if (round is not null) await _mongo.UnassignStageBracketSeatAsync(round.Id!, targetUserId, ct);
+        if (round is not null)
+        {
+            await _mongo.UnassignStageBracketSeatAsync(round.Id!, targetUserId, ct);
+            await RevokeMicAsync(round.Id!, targetUserId);
+        }
         await _mongo.LogStageBracketHostActionAsync(new StageBracketHostAction
         {
             RoomId = roomId, HostUserId = room.HostUserId, TargetUserId = targetUserId,
@@ -620,7 +628,11 @@ public class StageBracketHub : Hub
             Reason = reason, CreatedAt = DateTime.UtcNow,
         }, ct);
         var round = await _mongo.GetActiveStageBracketRoundAsync(roomId, ct);
-        if (round is not null) await _mongo.UnassignStageBracketSeatAsync(round.Id!, targetUserId, ct);
+        if (round is not null)
+        {
+            await _mongo.UnassignStageBracketSeatAsync(round.Id!, targetUserId, ct);
+            await RevokeMicAsync(round.Id!, targetUserId);
+        }
         await _mongo.LogStageBracketHostActionAsync(new StageBracketHostAction
         {
             RoomId = roomId, HostUserId = room.HostUserId, TargetUserId = targetUserId,
@@ -664,6 +676,64 @@ public class StageBracketHub : Hub
         await _hubCtx.Clients.Group(RoomGroup(roomId)).SendAsync("ChatMessage", ShapeChat(saved), ct);
         return saved.Id;
     }
+
+    // ─── Audience verdict ("who's convincing you?") ───────────
+    //  One vote per listener per round, changeable any time; debaters on
+    //  stage and the host don't vote. Stored in a Redis hash
+    //  sb:verdict:{roundId} (userId → left|right), 6 h TTL. Everyone gets
+    //  the live tally via VerdictChanged; your own pick comes back from
+    //  CastVerdict / GetMyVerdict (never inside the shared room state).
+
+    private static string VerdictKey(string roundId) => $"sb:verdict:{roundId}";
+
+    private async Task<(long left, long right)> VerdictCountsAsync(string roundId)
+    {
+        var all = await _redis.GetDatabase().HashValuesAsync(VerdictKey(roundId));
+        return (all.LongCount(v => v == "left"), all.LongCount(v => v == "right"));
+    }
+
+    public async Task<object> CastVerdict(string roomId, string side)
+    {
+        var ct = Context.ConnectionAborted;
+        var (_, isHost) = await AuthorizeAsync(roomId, ct);
+        if (isHost) throw new HubException("You're moderating — the audience decides.");
+        if (side is not ("left" or "right")) throw new HubException("Pick a side.");
+        var round = await _mongo.GetActiveStageBracketRoundAsync(roomId, ct)
+            ?? throw new HubException("No round right now.");
+        if (round.Status != "live") throw new HubException("Voting opens once the round is live.");
+        var meId = JwtService.GetUserId(Context.User!).ToString();
+        var seats = await _mongo.GetStageBracketSeatsAsync(round.Id!, ct);
+        if (seats.Any(s => s.OccupantUserId == meId) || round.ChallengerUserId == meId)
+            throw new HubException("Debaters can't vote — the audience decides.");
+
+        var db = _redis.GetDatabase();
+        await db.HashSetAsync(VerdictKey(round.Id!), meId, side);
+        await db.KeyExpireAsync(VerdictKey(round.Id!), TimeSpan.FromHours(6));
+        var (left, right) = await VerdictCountsAsync(round.Id!);
+        await _hubCtx.Clients.Group(RoomGroup(roomId)).SendAsync("VerdictChanged",
+            new { roomId, roundId = round.Id, left, right }, ct);
+        return new { roundId = round.Id, left, right, mine = side };
+    }
+
+    public async Task<object> GetMyVerdict(string roomId)
+    {
+        var ct = Context.ConnectionAborted;
+        await AuthorizeAsync(roomId, ct);
+        var round = await _mongo.GetActiveStageBracketRoundAsync(roomId, ct);
+        if (round is null) return new { roundId = (string?)null, left = 0L, right = 0L, mine = (string?)null };
+        var meId = JwtService.GetUserId(Context.User!).ToString();
+        var mine = (string?)await _redis.GetDatabase().HashGetAsync(VerdictKey(round.Id!), meId);
+        var (left, right) = await VerdictCountsAsync(round.Id!);
+        return new { roundId = round.Id, left, right, mine };
+    }
+
+    /// <summary>Cut a user's mic in this round's audio room right now.
+    /// Unseat / kick / ban used to only change the seat list: the speaker's
+    /// LiveKit token still allowed publishing (their page refreshes its
+    /// token only when the ACTIVE seat moves), so they kept talking to the
+    /// whole audience after being removed.</summary>
+    private Task RevokeMicAsync(string roundId, string userId) =>
+        _liveKit.SetCanPublishAsync($"sb-round-{roundId}", userId, false);
 
     // ─── LiveKit token (current speaker = canPublish) ─────────
 
@@ -749,6 +819,7 @@ public class StageBracketHub : Hub
             pendingCount = await _mongo.CountPendingStageBracketNominationsAsync(round.Id!, ct);
         }
         var chat = await _mongo.GetStageBracketChatAsync(room.Id!, 80, ct);
+        var (vLeft, vRight) = round is null ? (0L, 0L) : await VerdictCountsAsync(round.Id!);
 
         return new
         {
@@ -786,6 +857,8 @@ public class StageBracketHub : Hub
                 challengerUserId    = round.ChallengerUserId,
                 challengerUsername  = round.ChallengerUsername,
                 challengerEndsAt    = round.ChallengerEndsAt,
+                // Counts only — viewer-neutral, safe to broadcast.
+                verdict             = new { left = vLeft, right = vRight },
             },
             seats = seats.Select(s => new
             {

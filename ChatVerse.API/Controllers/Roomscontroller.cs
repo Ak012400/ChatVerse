@@ -1,4 +1,5 @@
 ﻿using ChatVerse.API.Extensions;
+using ChatVerse.API.Services;
 using ChatVerse.Domain.Constants;
 using ChatVerse.Domain.Entities;
 using ChatVerse.Infrastructure.Persistence.MongoDB;
@@ -6,6 +7,7 @@ using ChatVerse.Infrastructure.Persistence.Redis;
 using ChatVerse.Infrastructure.Services.UserState;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.SignalR;
 using System.Text.RegularExpressions;
 
 namespace ChatVerse.API.Controllers;
@@ -19,18 +21,28 @@ public class RoomsController : ControllerBase
     private readonly RedisService _redis;
     private readonly UserStateService _userState;
     private readonly ILogger<RoomsController> _logger;
+    private readonly Microsoft.AspNetCore.SignalR.IHubContext<ChatVerse.API.Hubs.ChatHub> _chatHub;
 
     public RoomsController(
         MongoService mongo,
         RedisService redis,
         UserStateService userState,
-        ILogger<RoomsController> logger)
+        ILogger<RoomsController> logger,
+        Microsoft.AspNetCore.SignalR.IHubContext<ChatVerse.API.Hubs.ChatHub> chatHub)
     {
         _mongo = mongo;
         _redis = redis;
         _userState = userState;
         _logger = logger;
+        _chatHub = chatHub;
     }
+
+    private const string NeedsApproval = "This room needs the owner's approval to enter.";
+
+    /// <summary>Access status of the caller for this room (see RoomAccess).</summary>
+    private Task<string> AccessAsync(Room room) =>
+        RoomAccess.GetStatusAsync(_mongo, _redis, room,
+            JwtService.GetUserId(User).ToString(), JwtService.GetUsername(User));
 
     // ============================================================
     //  GET /api/rooms
@@ -78,11 +90,14 @@ public class RoomsController : ControllerBase
         var ageVerified = await _userState.GetAgeVerifiedAsync(JwtService.GetUserId(User));
         var room = await _mongo.GetRoomBySlugAsync(slug);
 
-        if (room == null)
+        if (room == null || !room.IsActive)
             return NotFound(ApiResponse.Fail("Room not found"));
 
         if (room.Category == "18plus" && !ageVerified)
             return StatusCode(403, ApiResponse.Fail("Age verification required"));
+
+        if (!RoomAccess.CanEnter(await AccessAsync(room)))
+            return StatusCode(403, ApiResponse.Fail(NeedsApproval));
 
         var liveCount = await _redis.GetRoomActiveCountAsync(slug);
 
@@ -112,11 +127,15 @@ public class RoomsController : ControllerBase
         var ageVerified = await _userState.GetAgeVerifiedAsync(JwtService.GetUserId(User));
         var room = await _mongo.GetRoomBySlugAsync(slug);
 
-        if (room == null)
+        if (room == null || !room.IsActive)
             return NotFound(ApiResponse.Fail("Room not found"));
 
         if (room.Category == "18plus" && !ageVerified)
             return StatusCode(403, ApiResponse.Fail("Age verification required"));
+
+        // Private history used to be readable by anyone who knew the slug.
+        if (!RoomAccess.CanEnter(await AccessAsync(room)))
+            return StatusCode(403, ApiResponse.Fail(NeedsApproval));
 
         // Clamp limit
         limit = Math.Clamp(limit, 1, 100);
@@ -177,6 +196,8 @@ public class RoomsController : ControllerBase
         var ageVerified = await _userState.GetAgeVerifiedAsync(JwtService.GetUserId(User));
         if (room.Category == "18plus" && !ageVerified)
             return StatusCode(403, ApiResponse.Fail("Age verification required"));
+        if (!RoomAccess.CanEnter(await AccessAsync(room)))
+            return StatusCode(403, ApiResponse.Fail(NeedsApproval));
 
         var messages = await _mongo.GetRoomSpotifyTracksAsync(slug, limit);
 
@@ -261,6 +282,7 @@ public class RoomsController : ControllerBase
         // The creator joins their own room implicitly so it shows up in
         // their sidebar without an extra round-trip.
         await _redis.AddJoinedRoomAsync(meId, slug);
+        await _mongo.UpsertApprovedRoomMemberAsync(slug, meId, JwtService.GetUsername(User), decidedBy: meId);
 
         _logger.LogInformation("Private room {Slug} created by {UserId}", slug, meId);
 
@@ -309,16 +331,42 @@ public class RoomsController : ControllerBase
     public async Task<IActionResult> JoinByInvite(string token)
     {
         var meId = JwtService.GetUserId(User).ToString();
+        var meName = JwtService.GetUsername(User);
 
         var room = await _mongo.GetRoomByInviteTokenAsync(token);
         if (room == null || !room.IsActive)
             return NotFound(ApiResponse.Fail("Invite is invalid or expired"));
 
-        // Idempotent — adding a member that's already in the Redis set is a no-op.
-        await _redis.AddJoinedRoomAsync(meId, room.Slug);
+        var status = await AccessAsync(room);
+        if (!RoomAccess.CanEnter(status))
+        {
+            // The invite link no longer lets people straight in: it files an
+            // entry request the room's creator approves or declines.
+            var member = await _mongo.RequestRoomJoinAsync(room.Slug, meId, meName);
+            status = member.Status;
+            if (status == "pending")
+            {
+                // One owner ping per requester per 10 min — re-clicking the
+                // link must not spam the creator.
+                var pingKey = $"roomreq:ping:{room.Slug}:{meId}";
+                if (await _redis.GetCounterAsync(pingKey) == 0)
+                {
+                    await _redis.IncrementCounterAsync(pingKey, TimeSpan.FromMinutes(10));
+                    await _chatHub.Clients.User(room.CreatedBy!).SendAsync("RoomJoinRequest", new
+                    {
+                        roomSlug    = room.Slug,
+                        roomName    = room.DisplayName,
+                        userId      = meId,
+                        username    = meName,
+                        requestedAt = member.RequestedAt,
+                    });
+                }
+                _logger.LogInformation("User {UserId} requested to join room {Slug}", meId, room.Slug);
+            }
+        }
 
-        _logger.LogInformation("User {UserId} joined private room {Slug} via invite",
-            meId, room.Slug);
+        if (RoomAccess.CanEnter(status))
+            await _redis.AddJoinedRoomAsync(meId, room.Slug);   // sidebar "My rooms"
 
         return Ok(ApiResponse<object>.Ok(new
         {
@@ -327,7 +375,110 @@ public class RoomsController : ControllerBase
             description = room.Description,
             iconEmoji   = room.IconEmoji,
             category    = room.Category,
-        }, "Joined room"));
+            status,                                   // owner | approved | pending | declined
+        }, RoomAccess.CanEnter(status) ? "Joined room" : "Request sent to the room owner"));
+    }
+
+    // ============================================================
+    //  GET /api/rooms/{slug}/access
+    //  The caller's entry status — lets the room page show "waiting for
+    //  approval" instead of an empty, silently-broken chat.
+    // ============================================================
+    [HttpGet("{slug}/access")]
+    public async Task<IActionResult> GetAccess(string slug)
+    {
+        var room = await _mongo.GetRoomBySlugAsync(slug);
+        if (room == null || !room.IsActive) return NotFound(ApiResponse.Fail("Room not found"));
+        var status = await AccessAsync(room);
+        return Ok(ApiResponse<object>.Ok(new
+        {
+            slug, status, canEnter = RoomAccess.CanEnter(status),
+            displayName = room.DisplayName, iconEmoji = room.IconEmoji,
+        }));
+    }
+
+    // ============================================================
+    //  POST /api/rooms/{slug}/request
+    //  Ask to enter a user-created room from inside the app (e.g. after
+    //  a decline, or when opened by slug instead of the invite link).
+    // ============================================================
+    [HttpPost("{slug}/request")]
+    public async Task<IActionResult> RequestEntry(string slug)
+    {
+        var room = await _mongo.GetRoomBySlugAsync(slug);
+        if (room == null || !room.IsActive) return NotFound(ApiResponse.Fail("Room not found"));
+
+        var status = await AccessAsync(room);
+        if (RoomAccess.CanEnter(status))
+            return Ok(ApiResponse<object>.Ok(new { slug, status }));
+
+        // Re-request after a decline at most every 10 minutes.
+        var meId = JwtService.GetUserId(User).ToString();
+        var meName = JwtService.GetUsername(User);
+        var limitKey = $"roomreq:retry:{slug}:{meId}";
+        if (status == "declined" && await _redis.GetCounterAsync(limitKey) > 0)
+            return StatusCode(429, ApiResponse.Fail("The owner declined recently. Try again in a few minutes."));
+        await _redis.IncrementCounterAsync(limitKey, TimeSpan.FromMinutes(10));
+
+        var member = await _mongo.RequestRoomJoinAsync(slug, meId, meName);
+        if (member.Status == "pending")
+        {
+            await _chatHub.Clients.User(room.CreatedBy!).SendAsync("RoomJoinRequest", new
+            {
+                roomSlug = slug, roomName = room.DisplayName, userId = meId, username = meName,
+                requestedAt = member.RequestedAt,
+            });
+        }
+        return Ok(ApiResponse<object>.Ok(new { slug, status = member.Status }, "Request sent to the room owner"));
+    }
+
+    // ============================================================
+    //  GET /api/rooms/{slug}/requests        (owner only)
+    //  POST /api/rooms/{slug}/requests/{userId}/approve|decline
+    // ============================================================
+    [HttpGet("{slug}/requests")]
+    public async Task<IActionResult> GetRequests(string slug)
+    {
+        var room = await _mongo.GetRoomBySlugAsync(slug);
+        if (room == null) return NotFound(ApiResponse.Fail("Room not found"));
+        if (room.CreatedBy != JwtService.GetUserId(User).ToString())
+            return StatusCode(403, ApiResponse.Fail("Only the room owner can see entry requests"));
+
+        var pending = await _mongo.GetPendingRoomRequestsAsync(slug);
+        return Ok(ApiResponse<object>.Ok(pending.Select(m => new
+        {
+            userId = m.UserId, username = m.Username, requestedAt = m.RequestedAt,
+        })));
+    }
+
+    [HttpPost("{slug}/requests/{userId}/approve")]
+    public Task<IActionResult> ApproveRequest(string slug, string userId) => DecideAsync(slug, userId, approve: true);
+
+    [HttpPost("{slug}/requests/{userId}/decline")]
+    public Task<IActionResult> DeclineRequest(string slug, string userId) => DecideAsync(slug, userId, approve: false);
+
+    private async Task<IActionResult> DecideAsync(string slug, string userId, bool approve)
+    {
+        var meId = JwtService.GetUserId(User).ToString();
+        var room = await _mongo.GetRoomBySlugAsync(slug);
+        if (room == null || !room.IsActive) return NotFound(ApiResponse.Fail("Room not found"));
+        if (room.CreatedBy != meId)
+            return StatusCode(403, ApiResponse.Fail("Only the room owner can approve entry"));
+
+        var member = await _mongo.DecideRoomJoinAsync(slug, userId, approve, meId);
+        if (member == null)
+            return NotFound(ApiResponse.Fail("No pending request from this user"));
+
+        if (approve) await _redis.AddJoinedRoomAsync(userId, slug);
+
+        await _chatHub.Clients.User(userId).SendAsync("RoomJoinDecision", new
+        {
+            roomSlug = slug, roomName = room.DisplayName, iconEmoji = room.IconEmoji, approved = approve,
+        });
+        _logger.LogInformation("Room {Slug}: owner {Owner} {Decision} {UserId}",
+            slug, meId, approve ? "approved" : "declined", userId);
+
+        return Ok(ApiResponse<object>.Ok(new { slug, userId, status = member.Status }));
     }
 
     // ============================================================
@@ -340,7 +491,11 @@ public class RoomsController : ControllerBase
     public async Task<IActionResult> GetMyRooms()
     {
         var meId = JwtService.GetUserId(User).ToString();
-        var slugs = await _redis.GetJoinedRoomsAsync(meId);
+        // Redis joined-set (fast, but in-memory on the free tier) ∪ approved
+        // memberships in Mongo (survive a Redis wipe).
+        var slugs = (await _redis.GetJoinedRoomsAsync(meId))
+            .Union(await _mongo.GetApprovedRoomSlugsAsync(meId))
+            .Distinct().ToList();
         if (slugs.Count == 0) return Ok(ApiResponse<object>.Ok(Array.Empty<object>()));
 
         var rooms = await _mongo.GetRoomsBySlugsAsync(slugs);

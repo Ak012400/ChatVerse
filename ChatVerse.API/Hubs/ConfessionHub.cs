@@ -81,10 +81,13 @@ public class ConfessionHub : Hub
         var saved = await _mongo.InsertConfessionAsync(c);
         var dto = ToFeedDto(saved, meId);
 
-        // Fan to today's feed group, including the poster — they see
-        // their own card glide in at the top, with the "mine" flag set.
+        // Fan to today's feed group. The pushed card is viewer-neutral
+        // (mine = false, no mineEmoji): it used to carry the POSTER's
+        // view, so every reader saw the new card as "yours" with its
+        // reaction buttons disabled until they reloaded. The poster gets
+        // their own view from this call's return value.
         await Clients.Group(FeedGroup(saved.Date))
-            .SendAsync("ConfessionPosted", dto);
+            .SendAsync("ConfessionPosted", ToFeedDto(saved, callerUserId: ""));
 
         return dto;
     }
@@ -110,16 +113,23 @@ public class ConfessionHub : Hub
     public async Task<object> React(string confessionId, string emoji)
     {
         var meId = JwtService.GetUserId(Context.User!).ToString();
+        // The page already disables reacting to your own card; enforce it
+        // here too so an author can't push their own confession up the
+        // daily ranking (the top one wins the reveal offer).
+        var target = await _mongo.GetConfessionByIdAsync(confessionId);
+        if (target is not null && target.AuthorUserId == meId)
+            throw new HubException("You can't react to your own confession.");
         var updated = await _mongo.ToggleConfessionReactionAsync(confessionId, meId, emoji);
         if (updated is null)
             throw new HubException("Couldn't react — confession may have expired.");
 
         var dto = ToFeedDto(updated, meId);
-        // Push the FULL updated card to everyone on today's feed so
-        // counts stay live. Sends the same payload as the post event
-        // — client merges by id.
+        // Push the updated counts to everyone on today's feed. Viewer-
+        // neutral for the same reason as ConfessionPosted (it used to show
+        // the reactor's pick as everyone's own); clients keep their own
+        // mine / mineEmoji and take only the counts from this event.
         await Clients.Group(FeedGroup(updated.Date))
-            .SendAsync("ReactionUpdated", dto);
+            .SendAsync("ReactionUpdated", ToFeedDto(updated, callerUserId: ""));
         return dto;
     }
 

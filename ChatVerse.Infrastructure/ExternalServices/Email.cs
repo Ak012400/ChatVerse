@@ -27,6 +27,7 @@ public class BrevoEmailService
 
     // Header-level "From" identity. For Gmail this MUST equal the
     // authenticated username — Gmail rejects mismatches as spoofing.
+    private readonly string? _smtpSecurity;
     private readonly string _senderEmail;
     private readonly string _senderName;
     private readonly ILogger<BrevoEmailService> _logger;
@@ -44,6 +45,10 @@ public class BrevoEmailService
         _smtpPort = int.TryParse(config["Smtp:Port"], out var p) ? p : 587;
         _smtpUser = config["Smtp:Username"] ?? "";
         _smtpPass = config["Smtp:Password"] ?? "";
+        // Optional: None | StartTls | SslOnConnect. Unset = pick by port
+        // (465 → SSL, else STARTTLS) as before. "None" is for a local
+        // test inbox such as smtp4dev, which speaks plain SMTP.
+        _smtpSecurity = config["Smtp:Security"];
 
         // Sender defaults to the SMTP username — that's what Gmail
         // requires anyway. Explicit Smtp:FromEmail / Brevo:SenderEmail
@@ -130,7 +135,8 @@ public class BrevoEmailService
     private async Task<bool> SendEmailAsync(
         string toEmail, string subject, string htmlContent, string textContent)
     {
-        if (string.IsNullOrWhiteSpace(_smtpUser) || string.IsNullOrWhiteSpace(_smtpPass))
+        var plainLocalSmtp = string.Equals(_smtpSecurity, "None", StringComparison.OrdinalIgnoreCase);
+        if (!plainLocalSmtp && (string.IsNullOrWhiteSpace(_smtpUser) || string.IsNullOrWhiteSpace(_smtpPass)))
         {
             _logger.LogError(
                 "SMTP credentials missing (Smtp:Username / Smtp:Password). Email NOT sent to {Email}",
@@ -167,13 +173,24 @@ public class BrevoEmailService
             client.Timeout = 15_000;
 
             // 465 = implicit SSL; 587 = STARTTLS (Gmail default).
-            var secureOpts = _smtpPort == 465
-                ? SecureSocketOptions.SslOnConnect
-                : SecureSocketOptions.StartTls;
+            var secureOpts = _smtpSecurity?.ToLowerInvariant() switch
+            {
+                "none"         => SecureSocketOptions.None,
+                "starttls"     => SecureSocketOptions.StartTls,
+                "sslonconnect" => SecureSocketOptions.SslOnConnect,
+                _ => _smtpPort == 465
+                    ? SecureSocketOptions.SslOnConnect
+                    : SecureSocketOptions.StartTls,
+            };
 
             using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(20));
             await client.ConnectAsync(_smtpHost, _smtpPort, secureOpts, cts.Token);
-            await client.AuthenticateAsync(_smtpUser, _smtpPass, cts.Token);
+            // A plain local test inbox may not offer AUTH at all — only log
+            // in when the server asks for it. Real providers always do.
+            if (!plainLocalSmtp
+                || (!string.IsNullOrWhiteSpace(_smtpUser)
+                    && client.Capabilities.HasFlag(SmtpCapabilities.Authentication)))
+                await client.AuthenticateAsync(_smtpUser, _smtpPass, cts.Token);
             await client.SendAsync(msg, cts.Token);
             await client.DisconnectAsync(true, cts.Token);
 

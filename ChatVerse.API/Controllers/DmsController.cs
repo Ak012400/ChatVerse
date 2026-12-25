@@ -184,6 +184,8 @@ public class DmsController : ControllerBase
         var meName = JwtService.GetUsername(User);
         if (meId == otherUserId)
             return BadRequest(ApiResponse.Fail("You can't DM yourself"));
+        if (!await _postgres.IsActiveRegisteredUserAsync(Guid.Parse(otherUserId)))
+            return StatusCode(403, ApiResponse.Fail("You can't message this user."));
 
         // Same block rule as ChatHub.SendDm (either direction).
         if (await _mongo.IsBlockedAsync(otherUserId, meId) || await _mongo.IsBlockedAsync(meId, otherUserId))

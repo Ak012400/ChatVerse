@@ -418,11 +418,23 @@ public class PostgresProcService
     public async Task<(bool Success, string? Error)> ReviewReportAsync(
         Guid reportId, Guid reviewerId, string outcome, string? note)
     {
+        // The API speaks "valid" / "invalid" / "dismissed"; the proc's
+        // p_outcome is the trust.report_status enum, whose labels are
+        // reviewed_valid / reviewed_invalid / dismissed. Sending the raw
+        // word as varchar failed every admin review.
+        var status = outcome switch
+        {
+            "valid"     => "reviewed_valid",
+            "invalid"   => "reviewed_invalid",
+            "dismissed" => "dismissed",
+            _           => outcome,
+        };
         var conn = await GetOpenConnectionAsync();
         await using var cmd = Proc(conn, "trust.usp_review_report");
         cmd.Parameters.AddWithValue("p_report_id", reportId);
         cmd.Parameters.AddWithValue("p_reviewer_id", reviewerId);
-        cmd.Parameters.Add(new NpgsqlParameter("p_outcome", NpgsqlDbType.Varchar) { Value = outcome });
+        // Untyped, so Postgres casts the text to the enum itself.
+        cmd.Parameters.Add(new NpgsqlParameter("p_outcome", NpgsqlDbType.Unknown) { Value = status });
         cmd.Parameters.AddWithValue("p_review_note", (object?)note ?? DBNull.Value);
         cmd.Parameters.Add(new NpgsqlParameter("p_success", NpgsqlDbType.Boolean) { Direction = ParameterDirection.Output });
         cmd.Parameters.Add(new NpgsqlParameter("p_error", NpgsqlDbType.Varchar) { Direction = ParameterDirection.Output });
@@ -440,11 +452,18 @@ public class PostgresProcService
     public async Task<(bool Success, string? Error)> ReviewDocumentAsync(
         Guid docId, Guid reviewerId, string outcome, string? rejectReason)
     {
+        // API "approve" / "reject" → iam.doc_verify_status "approved" / "rejected".
+        var status = outcome switch
+        {
+            "approve" => "approved",
+            "reject"  => "rejected",
+            _         => outcome,
+        };
         var conn = await GetOpenConnectionAsync();
         await using var cmd = Proc(conn, "iam.usp_review_document_verification");
         cmd.Parameters.AddWithValue("p_doc_id", docId);
         cmd.Parameters.AddWithValue("p_reviewer_id", reviewerId);
-        cmd.Parameters.Add(new NpgsqlParameter("p_outcome", NpgsqlDbType.Varchar) { Value = outcome });
+        cmd.Parameters.Add(new NpgsqlParameter("p_outcome", NpgsqlDbType.Unknown) { Value = status });
         cmd.Parameters.AddWithValue("p_reject_reason", (object?)rejectReason ?? DBNull.Value);
         cmd.Parameters.Add(new NpgsqlParameter("p_success", NpgsqlDbType.Boolean) { Direction = ParameterDirection.Output });
         cmd.Parameters.Add(new NpgsqlParameter("p_error", NpgsqlDbType.Varchar) { Direction = ParameterDirection.Output });
@@ -571,6 +590,18 @@ public class PostgresProcService
             cmd.Parameters["p_report_id"].Value == DBNull.Value ? null : (Guid?)cmd.Parameters["p_report_id"].Value,
             cmd.Parameters["p_error"].Value == DBNull.Value ? null : (string?)cmd.Parameters["p_error"].Value
         );
+    }
+
+    /// <summary>True when the id belongs to an existing, registered (not
+    /// guest), active account. Used to refuse DMs to guests, banned users
+    /// and made-up ids (those messages were stored and went nowhere).</summary>
+    public async Task<bool> IsActiveRegisteredUserAsync(Guid userId)
+    {
+        var conn = await GetOpenConnectionAsync();
+        await using var cmd = new NpgsqlCommand(
+            "SELECT EXISTS(SELECT 1 FROM user_auth.users WHERE id = @id AND is_guest = false AND status = 'active')", conn);
+        cmd.Parameters.AddWithValue("id", userId);
+        return (bool)(await cmd.ExecuteScalarAsync() ?? false);
     }
 
     // ── Quick trust score read (no proc needed) ───────────────
