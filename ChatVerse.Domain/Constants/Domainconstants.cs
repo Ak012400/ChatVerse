@@ -172,6 +172,10 @@ public static class MongoCollections
     public const string Rooms = "rooms";
     /// <summary>Who may enter a user-created room (owner approval).</summary>
     public const string RoomMembers = "room_members";
+    /// <summary>Two-way connections (needed for direct calls).</summary>
+    public const string UserConnections = "user_connections";
+    /// <summary>Per-user privacy choices (who can call me…).</summary>
+    public const string UserPrefs = "user_prefs";
     public const string ModerationLogs = "moderation_logs";
     public const string VideoSessions = "video_sessions";
     public const string DmMessages = "dm_messages";

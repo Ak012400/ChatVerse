@@ -256,6 +256,50 @@ public class Room
 }
 
 /// <summary>
+/// A connection between two people (both agreed). Needed before one can
+/// ring the other with a direct call — random 1-on-1 / group matching stay
+/// open to everyone. One row per pair (unique PairKey "lo:hi").
+/// </summary>
+public class UserConnection
+{
+    [BsonId]
+    [BsonRepresentation(BsonType.ObjectId)]
+    public string? Id { get; set; }
+
+    /// <summary>The two user ids, ordinal-sorted, joined with ':'.</summary>
+    public string PairKey { get; set; } = default!;
+
+    public string RequesterId { get; set; } = default!;
+    public string RequesterUsername { get; set; } = default!;
+    public string AddresseeId { get; set; } = default!;
+    public string AddresseeUsername { get; set; } = default!;
+
+    /// <summary>"pending" | "accepted" | "declined"</summary>
+    public string Status { get; set; } = "pending";
+
+    /// <summary>"direct" | "random". A request sent from a random 1-on-1
+    /// call keeps the other person's name hidden from the requester until
+    /// they accept (random calls are anonymous).</summary>
+    public string Source { get; set; } = "direct";
+
+    public DateTime RequestedAt { get; set; }
+    public DateTime? RespondedAt { get; set; }
+}
+
+/// <summary>Per-user privacy choices. Missing row = defaults.</summary>
+public class UserPrefs
+{
+    [BsonId]
+    public string UserId { get; set; } = default!;
+
+    /// <summary>Who may ring me with a direct call:
+    /// "connections" (default) | "everyone".</summary>
+    public string CallsFrom { get; set; } = "connections";
+
+    public DateTime UpdatedAt { get; set; }
+}
+
+/// <summary>
 /// Entry ticket for a USER-CREATED chat room. Nobody but the creator gets in
 /// until the creator approves their request. Seeded public rooms (no
 /// creator) don't use this. One row per (room, user); unique index.

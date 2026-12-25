@@ -20,6 +20,9 @@ public partial class MongoService
     private IMongoCollection<Room> Rooms => _db.GetCollection<Room>(MongoCollections.Rooms);
     // Who may enter a user-created room (owner approval).
     private IMongoCollection<RoomMember> RoomMembers => _db.GetCollection<RoomMember>(MongoCollections.RoomMembers);
+    // Two-way connections (direct calls need one) + per-user privacy prefs.
+    private IMongoCollection<UserConnection> UserConnections => _db.GetCollection<UserConnection>(MongoCollections.UserConnections);
+    private IMongoCollection<UserPrefs> UserPrefsCol => _db.GetCollection<UserPrefs>(MongoCollections.UserPrefs);
     private IMongoCollection<ModerationLog> ModerationLogs => _db.GetCollection<ModerationLog>(MongoCollections.ModerationLogs);
     private IMongoCollection<VideoSession> VideoSessions => _db.GetCollection<VideoSession>(MongoCollections.VideoSessions);
     private IMongoCollection<DmMessage> DmMessages => _db.GetCollection<DmMessage>(MongoCollections.DmMessages);
@@ -580,6 +583,114 @@ public partial class MongoService
         {
             Interlocked.Exchange(ref _roomMemberIndexEnsured, 0);   // retry next call
         }
+    }
+
+    // ── Connections ─────────────────────────────────────────────
+
+    private int _connectionIndexEnsured;
+
+    /// <summary>One key per pair, whoever asked first.</summary>
+    public static string ConnectionPairKey(string a, string b) =>
+        string.CompareOrdinal(a, b) <= 0 ? $"{a}:{b}" : $"{b}:{a}";
+
+    private async Task EnsureConnectionIndexAsync()
+    {
+        if (Interlocked.CompareExchange(ref _connectionIndexEnsured, 1, 0) != 0) return;
+        try
+        {
+            await UserConnections.Indexes.CreateManyAsync(new[]
+            {
+                new CreateIndexModel<UserConnection>(
+                    Builders<UserConnection>.IndexKeys.Ascending(c => c.PairKey),
+                    new CreateIndexOptions { Unique = true, Name = "uniq_pair" }),
+                new CreateIndexModel<UserConnection>(
+                    Builders<UserConnection>.IndexKeys.Ascending(c => c.RequesterId).Ascending(c => c.Status),
+                    new CreateIndexOptions { Name = "requester_status" }),
+                new CreateIndexModel<UserConnection>(
+                    Builders<UserConnection>.IndexKeys.Ascending(c => c.AddresseeId).Ascending(c => c.Status),
+                    new CreateIndexOptions { Name = "addressee_status" }),
+            });
+        }
+        catch
+        {
+            Interlocked.Exchange(ref _connectionIndexEnsured, 0);
+        }
+    }
+
+    public async Task<UserConnection?> GetConnectionAsync(string a, string b)
+    {
+        await EnsureConnectionIndexAsync();
+        var key = ConnectionPairKey(a, b);
+        return await UserConnections.Find(c => c.PairKey == key).FirstOrDefaultAsync();
+    }
+
+    public async Task<bool> AreConnectedAsync(string a, string b)
+    {
+        var c = await GetConnectionAsync(a, b);
+        return c?.Status == "accepted";
+    }
+
+    /// <summary>Create or overwrite the pair's row as a fresh pending request.</summary>
+    public async Task<UserConnection> PutConnectionRequestAsync(UserConnection c)
+    {
+        await EnsureConnectionIndexAsync();
+        c.PairKey = ConnectionPairKey(c.RequesterId, c.AddresseeId);
+        c.Status = "pending";
+        c.RequestedAt = DateTime.UtcNow;
+        c.RespondedAt = null;
+        var existing = await UserConnections.Find(x => x.PairKey == c.PairKey).FirstOrDefaultAsync();
+        // Keep the row's id; a brand-new pair needs one made here — an
+        // upsert with a null id stores `_id: null`, and the next new pair
+        // then fails on the duplicate key.
+        c.Id = existing?.Id ?? ObjectId.GenerateNewId().ToString();
+        await UserConnections.ReplaceOneAsync(x => x.PairKey == c.PairKey, c, new ReplaceOptions { IsUpsert = true });
+        return c;
+    }
+
+    /// <summary>The addressee answers a PENDING request. Null if there was none.</summary>
+    public async Task<UserConnection?> RespondToConnectionAsync(string requesterId, string addresseeId, bool accept)
+    {
+        await EnsureConnectionIndexAsync();
+        var key = ConnectionPairKey(requesterId, addresseeId);
+        return await UserConnections.FindOneAndUpdateAsync(
+            c => c.PairKey == key && c.RequesterId == requesterId && c.AddresseeId == addresseeId && c.Status == "pending",
+            Builders<UserConnection>.Update
+                .Set(c => c.Status, accept ? "accepted" : "declined")
+                .Set(c => c.RespondedAt, DateTime.UtcNow),
+            new FindOneAndUpdateOptions<UserConnection> { ReturnDocument = ReturnDocument.After });
+    }
+
+    public async Task<bool> DeleteConnectionAsync(string a, string b)
+    {
+        await EnsureConnectionIndexAsync();
+        var key = ConnectionPairKey(a, b);
+        var r = await UserConnections.DeleteOneAsync(c => c.PairKey == key);
+        return r.DeletedCount == 1;
+    }
+
+    /// <summary>Everything that involves me and is still live (pending or accepted).</summary>
+    public async Task<List<UserConnection>> GetConnectionsForUserAsync(string userId)
+    {
+        await EnsureConnectionIndexAsync();
+        var f = Builders<UserConnection>.Filter;
+        var filter = f.And(
+            f.Or(f.Eq(c => c.RequesterId, userId), f.Eq(c => c.AddresseeId, userId)),
+            f.In(c => c.Status, new[] { "pending", "accepted" }));
+        return await UserConnections.Find(filter).SortByDescending(c => c.RequestedAt).Limit(1000).ToListAsync();
+    }
+
+    public async Task<UserPrefs> GetUserPrefsAsync(string userId)
+    {
+        return await UserPrefsCol.Find(p => p.UserId == userId).FirstOrDefaultAsync()
+               ?? new UserPrefs { UserId = userId };
+    }
+
+    public async Task SetCallsFromAsync(string userId, string callsFrom)
+    {
+        await UserPrefsCol.UpdateOneAsync(
+            p => p.UserId == userId,
+            Builders<UserPrefs>.Update.Set(p => p.CallsFrom, callsFrom).Set(p => p.UpdatedAt, DateTime.UtcNow),
+            new UpdateOptions { IsUpsert = true });
     }
 
     public async Task<RoomMember?> GetRoomMemberAsync(string roomSlug, string userId)
