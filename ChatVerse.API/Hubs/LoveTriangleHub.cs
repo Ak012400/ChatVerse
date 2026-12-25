@@ -85,6 +85,9 @@ public class LoveTriangleHub : Hub
 
     public async Task<object> Register()
     {
+        await Context.GetHttpContext()!.RequestServices
+            .GetRequiredService<ChatVerse.API.Moderation.DatingAgeGate>()
+            .EnsureAllowedAsync(Context.User!, "Love Triangle");
         var meId = JwtService.GetUserId(Context.User!).ToString();
         var target = NextSundayTenPmIst(DateTime.UtcNow);
         var weekStart = WeekStartOf(target);

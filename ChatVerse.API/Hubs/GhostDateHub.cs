@@ -72,6 +72,9 @@ public class GhostDateHub : Hub
 
     public async Task<object> Register()
     {
+        await Context.GetHttpContext()!.RequestServices
+            .GetRequiredService<ChatVerse.API.Moderation.DatingAgeGate>()
+            .EnsureAllowedAsync(Context.User!, "Ghost Date");
         // The reveal/re-pair mechanic needs a stable identity; guests
         // expire in 24h and are free to mass-create. The page is
         // registered-only — enforce it here too.

@@ -259,6 +259,9 @@ public class GhostRoomHub : Hub
     {
         var ct = Context.ConnectionAborted;
         var (_, _, _) = await AuthorizeAsync(roomId, ct);
+        await Context.GetHttpContext()!.RequestServices
+            .GetRequiredService<ChatVerse.API.Moderation.DatingAgeGate>()
+            .EnsureAllowedAsync(Context.User!, "Ghost dating");
 
         var meId = JwtService.GetUserId(Context.User!).ToString();
         var voyager = await _mongo.GetVoyagerAsync(roomId, meId, ct)

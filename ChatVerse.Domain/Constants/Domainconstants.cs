@@ -338,6 +338,22 @@ public static class Theater
     public const int EmptyTimeoutSeconds = 300;
     /// <summary>Slug prefix so client-side routing can detect theater rooms.</summary>
     public const string SlugPrefix = "th-";
+    /// <summary>How long a theater (and its creator record) can live.</summary>
+    public static readonly TimeSpan MaxLifetime = TimeSpan.FromHours(8);
+    /// <summary>"{creatorId}:{creatorName}:{title}:{createdAt}" — written when
+    /// the room is created; it's the source of truth for who the creator is
+    /// and whether the room still exists (ending the room deletes it).</summary>
+    public static string MetaKey(string roomName) => $"theater:active:{roomName}";
+    /// <summary>Set when the creator removes someone — they can't rejoin.</summary>
+    public static string BanKey(string roomName, string userId) => $"theater:banned:{roomName}:{userId}";
+
+    /// <summary>(creatorId, creatorName) from the metadata value, or empty.</summary>
+    public static (string userId, string username) CreatorFromMeta(string? meta)
+    {
+        if (string.IsNullOrWhiteSpace(meta)) return ("", "");
+        var parts = meta.Split(':', 3);
+        return parts.Length >= 2 ? (parts[0], parts[1]) : ("", "");
+    }
 }
 
 public static class AgeVerification

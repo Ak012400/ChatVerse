@@ -5,6 +5,7 @@ using ChatVerse.Infrastructure.Services.LiveKit;
 using ChatVerse.Infrastructure.Services.UserState;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.SignalR;
 
 namespace ChatVerse.API.Controllers;
 
@@ -33,19 +34,22 @@ public class TheaterController : ControllerBase
     private readonly RedisService _redis;
     private readonly UserStateService _userState;
     private readonly ILogger<TheaterController> _logger;
+    private readonly Microsoft.AspNetCore.SignalR.IHubContext<ChatVerse.API.Hubs.ChatHub> _chatHub;
 
-    private static string TheaterKey(string roomName) => $"theater:active:{roomName}";
+    private static string TheaterKey(string roomName) => Theater.MetaKey(roomName);
 
     public TheaterController(
         LiveKitService liveKit,
         RedisService redis,
         UserStateService userState,
-        ILogger<TheaterController> logger)
+        ILogger<TheaterController> logger,
+        Microsoft.AspNetCore.SignalR.IHubContext<ChatVerse.API.Hubs.ChatHub> chatHub)
     {
         _liveKit = liveKit;
         _redis = redis;
         _userState = userState;
         _logger = logger;
+        _chatHub = chatHub;
     }
 
     // ============================================================
@@ -86,7 +90,7 @@ public class TheaterController : ControllerBase
         await _redis.SetStringAsync(
             TheaterKey(roomName),
             $"{userId}:{username}:{req.Title}:{DateTime.UtcNow:O}",
-            TimeSpan.FromHours(4));
+            Theater.MaxLifetime);   // was 4h while the room itself lives 8h
 
         var token = _liveKit.GenerateToken(roomName: roomName, userId: userId, username: username);
 
@@ -124,6 +128,16 @@ public class TheaterController : ControllerBase
         if (string.IsNullOrWhiteSpace(req.RoomName) || !req.RoomName.StartsWith(Theater.SlugPrefix))
             return BadRequest(ApiResponse.Fail("Invalid theater room name"));
 
+        // The room must still exist. Before, any made-up "th-…" name (or an
+        // ENDED room's old link) got a token and LiveKit quietly created a
+        // fresh room — "End room" didn't actually stop anyone rejoining.
+        var meta = await _redis.GetStringAsync(TheaterKey(req.RoomName));
+        if (string.IsNullOrEmpty(meta))
+            return NotFound(ApiResponse.Fail("This theater has ended or doesn't exist."));
+        // Removed by the creator → can't walk back in with the same link.
+        if (await _redis.KeyExistsAsync(Theater.BanKey(req.RoomName, userId)))
+            return StatusCode(403, ApiResponse.Fail("You were removed from this theater."));
+
         var participants = await _liveKit.GetRoomParticipantsAsync(req.RoomName);
         if (participants.Count >= Theater.MaxParticipants)
             return StatusCode(409, ApiResponse.Fail(
@@ -149,30 +163,58 @@ public class TheaterController : ControllerBase
     [HttpGet("active")]
     public async Task<IActionResult> ListActive()
     {
+        // Theater rooms are private, invite-only. This used to list EVERY
+        // running theater to every user (names included), which let anyone
+        // walk into a stranger's watch party. Now: only the caller's own.
+        var me = JwtService.GetUserId(User).ToString();
         var rooms = await _liveKit.ListActiveRoomsAsync();
-        var theaters = rooms
-            .Where(r => r.Name.StartsWith(Theater.SlugPrefix))
-            .Select(r => new
+        var theaters = new List<object>();
+        foreach (var r in rooms.Where(r => r.Name.StartsWith(Theater.SlugPrefix)))
+        {
+            var (creatorId, _) = Theater.CreatorFromMeta(await _redis.GetStringAsync(TheaterKey(r.Name)));
+            if (creatorId != me) continue;
+            theaters.Add(new
             {
                 roomName = r.Name,
                 participants = r.NumParticipants,
                 maxParticipants = Theater.MaxParticipants,
                 createdAt = DateTimeOffset.FromUnixTimeSeconds(r.CreationTime).ToString("o"),
             });
+        }
 
         return Ok(ApiResponse<object>.Ok(new { theaters }));
     }
 
     // ============================================================
     //  DELETE /api/theater/{roomName}
-    //  Host or any participant explicitly tears down the room.
+    //  The room's creator closes it for everyone.
+    //
+    //  This used to delete ANY LiveKit room for ANY signed-in user — not
+    //  even limited to theater rooms — so anyone could end other people's
+    //  group calls, PYAAR couple rooms or direct calls by name.
     // ============================================================
     [HttpDelete("{roomName}")]
     public async Task<IActionResult> End(string roomName)
     {
         var userId = JwtService.GetUserId(User).ToString();
+        if (string.IsNullOrWhiteSpace(roomName) || !roomName.StartsWith(Theater.SlugPrefix))
+            return BadRequest(ApiResponse.Fail("Invalid theater room name"));
+        var (creatorId, _) = Theater.CreatorFromMeta(await _redis.GetStringAsync(TheaterKey(roomName)));
+        if (string.IsNullOrEmpty(creatorId))
+            return NotFound(ApiResponse.Fail("This theater has ended or doesn't exist."));
+        if (creatorId != userId)
+            return StatusCode(403, ApiResponse.Fail("Only the room creator can close it."));
+
+        await _chatHub.Clients.Group($"theater:{roomName}").SendAsync("TheaterEnded", new
+        {
+            reason = "creator_ended",
+            byUsername = JwtService.GetUsername(User),
+            at = DateTime.UtcNow,
+        });
         await _liveKit.DeleteRoomAsync(roomName);
         await _redis.DeleteKeyAsync(TheaterKey(roomName));
+        foreach (var k in new[] { $"theater:state:{roomName}", $"theater:creator:{roomName}", $"theater:{roomName}" })
+            await _redis.DeleteKeyAsync(k);
         _logger.LogInformation("Theater room closed: {Room} by {User}", roomName, userId);
         return Ok(ApiResponse.Ok("Theater closed"));
     }
