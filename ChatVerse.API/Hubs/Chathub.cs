@@ -871,6 +871,11 @@ public class ChatHub : Hub
     //   "screenshare" → LiveKit screen-share path (Netflix-style sites)
     private const string TheaterModeCobrowse = "cobrowse";
     private const string TheaterModeScreenShare = "screenshare";
+    //   "ott"         → everyone opens the title on their OWN subscription
+    //                   (Netflix / Prime …); the ChatVerse browser extension
+    //                   keeps play / pause / seek in sync via the same
+    //                   TheaterControlChanged events. The url is the title link.
+    private const string TheaterModeOtt = "ott";
 
     // Hard cap — a theater room can't outlive 8 hours. Even if users
     // forget to close it, server expires the state automatically. The
@@ -1154,11 +1159,12 @@ public class ChatHub : Hub
         if (!await InTheaterAsync(roomName)) return;
 
         var normalisedMode = (mode ?? "").Trim().ToLowerInvariant();
-        if (normalisedMode != TheaterModeCobrowse && normalisedMode != TheaterModeScreenShare) return;
+        if (normalisedMode != TheaterModeCobrowse && normalisedMode != TheaterModeScreenShare
+            && normalisedMode != TheaterModeOtt) return;
 
-        // URL only matters in co-browse mode; trim it down in screen-share.
+        // URL matters in co-browse and OTT modes; dropped in screen-share.
         string? normalisedUrl = null;
-        if (normalisedMode == TheaterModeCobrowse && !string.IsNullOrWhiteSpace(url))
+        if (normalisedMode != TheaterModeScreenShare && !string.IsNullOrWhiteSpace(url))
         {
             if (url.Length > 2048) return;
             if (!url.StartsWith("http://", StringComparison.OrdinalIgnoreCase) &&
