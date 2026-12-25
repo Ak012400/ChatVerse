@@ -43,6 +43,13 @@ public class StoryChainHub : Hub
     private static readonly TimeSpan TurnTtl = TimeSpan.FromMinutes(10);
     private const int MaxSentenceChars = MongoService.StoryChainMaxSentenceChars;
 
+    /// <summary>Open Story Chain tabs per user. A turn handed to someone who
+    /// has left made everyone behind them wait the full 10 minutes.</summary>
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, int> OpenTabs = new();
+    /// <summary>When the turn-holder's last tab closes, their turn shrinks to
+    /// this — enough to come back after a reload, short enough not to stall.</summary>
+    private static readonly TimeSpan GoneGrace = TimeSpan.FromSeconds(60);
+
     public StoryChainHub(
         MongoService mongo,
         IConnectionMultiplexer redis,
@@ -58,6 +65,9 @@ public class StoryChainHub : Hub
     private IDatabase Db => _redis.GetDatabase();
     private static string QueueKey(string chainId) => $"sc:q:{chainId}";
     private static string TurnKey(string chainId)  => $"sc:t:{chainId}";
+    /// <summary>When the current turn really ends (unix ms) — lets a holder
+    /// who reloads get their remaining time back.</summary>
+    private static string TurnEndsKey(string chainId) => $"sc:te:{chainId}";
 
     /// <summary>The IST "today" string used as the chain key.
     /// Server is UTC; we shift by +5:30 to land in IST.</summary>
@@ -76,8 +86,65 @@ public class StoryChainHub : Hub
         // explicit subscribe call.
         var chain = await EnsureChainAsync();
         await Groups.AddToGroupAsync(Context.ConnectionId, GroupOf(chain.Id!));
+
+        var meId = Context.UserIdentifier;
+        if (!string.IsNullOrEmpty(meId))
+        {
+            OpenTabs.AddOrUpdate(meId, 1, (_, n) => n + 1);
+            // Back (e.g. after a reload) while holding the turn → restore
+            // the time that was left on it.
+            try
+            {
+                if ((string?)await Db.StringGetAsync(TurnKey(chain.Id!)) == meId
+                    && long.TryParse((string?)await Db.StringGetAsync(TurnEndsKey(chain.Id!)), out var endsMs))
+                {
+                    var left = DateTimeOffset.FromUnixTimeMilliseconds(endsMs) - DateTimeOffset.UtcNow;
+                    if (left > TimeSpan.Zero)
+                    {
+                        await Db.KeyExpireAsync(TurnKey(chain.Id!), left);
+                        await Clients.Caller.SendAsync("TurnAssigned", new
+                        {
+                            chainId   = chain.Id,
+                            expiresAt = DateTimeOffset.FromUnixTimeMilliseconds(endsMs).UtcDateTime,
+                        });
+                    }
+                }
+            }
+            catch (Exception ex) { _logger.LogDebug(ex, "Story chain turn restore failed"); }
+        }
         await base.OnConnectedAsync();
     }
+
+    public override async Task OnDisconnectedAsync(Exception? exception)
+    {
+        var meId = Context.UserIdentifier;
+        if (!string.IsNullOrEmpty(meId))
+        {
+            var left = OpenTabs.AddOrUpdate(meId, 0, (_, n) => Math.Max(0, n - 1));
+            if (left == 0)
+            {
+                OpenTabs.TryRemove(new KeyValuePair<string, int>(meId, 0));
+                // Last tab closed while it was my turn → shrink the turn so
+                // the queue moves on if I don't come back.
+                try
+                {
+                    var chain = await EnsureChainAsync();
+                    var turnKey = TurnKey(chain.Id!);
+                    if ((string?)await Db.StringGetAsync(turnKey) == meId)
+                    {
+                        var ttl = await Db.KeyTimeToLiveAsync(turnKey);
+                        if (ttl is null || ttl > GoneGrace)
+                            await Db.KeyExpireAsync(turnKey, GoneGrace);
+                    }
+                }
+                catch (Exception ex) { _logger.LogDebug(ex, "Story chain disconnect cleanup failed"); }
+            }
+        }
+        await base.OnDisconnectedAsync(exception);
+    }
+
+    private static bool IsOnline(string userId) =>
+        OpenTabs.TryGetValue(userId, out var n) && n > 0;
 
     // ─── State + reads ──────────────────────────────────────────
 
@@ -255,12 +322,19 @@ public class StoryChainHub : Hub
         var alreadySet = await Db.StringGetAsync(turnKey);
         if (alreadySet.HasValue) return (string?)alreadySet;
 
-        // Pop the queue head atomically.
-        var head = await Db.SortedSetPopAsync(QueueKey(chainId), Order.Ascending);
-        if (head is null) return null;
-
-        var userId = (string?)head.Value.Element;
-        if (string.IsNullOrEmpty(userId)) return null;
+        // Pop the queue head atomically — skipping anyone who has left the
+        // page (they'd hold the turn for 10 minutes with nobody writing).
+        string? userId = null;
+        for (var tries = 0; tries < 25 && userId is null; tries++)
+        {
+            var head = await Db.SortedSetPopAsync(QueueKey(chainId), Order.Ascending);
+            if (head is null) return null;
+            var candidate = (string?)head.Value.Element;
+            if (string.IsNullOrEmpty(candidate)) continue;
+            if (!IsOnline(candidate)) continue;   // gone — drop from the line
+            userId = candidate;
+        }
+        if (userId is null) return null;
 
         var ok = await Db.StringSetAsync(turnKey, userId, TurnTtl, When.NotExists);
         if (!ok)
@@ -273,11 +347,14 @@ public class StoryChainHub : Hub
             return (string?)await Db.StringGetAsync(turnKey);
         }
 
+        var endsAt = DateTimeOffset.UtcNow.Add(TurnTtl);
+        await Db.StringSetAsync(TurnEndsKey(chainId), endsAt.ToUnixTimeMilliseconds().ToString(), TurnTtl);
+
         // Push a TurnAssigned event JUST to the new holder.
         await Clients.User(userId).SendAsync("TurnAssigned", new
         {
             chainId,
-            expiresAt = DateTime.UtcNow.Add(TurnTtl),
+            expiresAt = endsAt.UtcDateTime,
         });
 
         await BroadcastQueueUpdateAsync(chainId);

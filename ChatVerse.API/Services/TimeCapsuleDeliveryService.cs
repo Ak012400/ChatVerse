@@ -101,7 +101,7 @@ public sealed class TimeCapsuleDeliveryService : BackgroundService
             {
                 try
                 {
-                    var recipient = PickRecipientFor(capsule, candidates);
+                    var recipient = await PickRecipientForAsync(capsule, candidates, mongo);
                     if (recipient is null)
                     {
                         _logger.LogWarning(
@@ -184,21 +184,25 @@ public sealed class TimeCapsuleDeliveryService : BackgroundService
     }
 
     /// <summary>
-    /// Pick the first candidate that ISN'T the author. Pool is already
-    /// random-sampled from Postgres, so any non-author is fair. Returns
-    /// null if pool only contains the author (degenerate case).
+    /// A random candidate who isn't the author and has no block either way
+    /// with them. The pool is sampled once per tick, and this used to return
+    /// its FIRST non-author for every capsule — so one person received every
+    /// capsule due in that tick. Returns null if nobody fits.
     /// </summary>
-    private static RandomUserPick? PickRecipientFor(
+    private static async Task<RandomUserPick?> PickRecipientForAsync(
         TimeCapsule capsule,
-        List<RandomUserPick> candidates)
+        List<RandomUserPick> candidates,
+        MongoService mongo)
     {
-        foreach (var c in candidates)
+        var author = capsule.AuthorUserId;
+        foreach (var c in candidates.OrderBy(_ => Random.Shared.Next()))
         {
-            if (capsule.AuthorUserId is not null &&
-                c.UserId.ToString().Equals(capsule.AuthorUserId, StringComparison.OrdinalIgnoreCase))
-            {
+            var id = c.UserId.ToString();
+            if (author is not null && id.Equals(author, StringComparison.OrdinalIgnoreCase))
                 continue;  // can't deliver to self
-            }
+            if (author is not null &&
+                (await mongo.IsBlockedAsync(author, id) || await mongo.IsBlockedAsync(id, author)))
+                continue;  // never hand a note to someone either side blocked
             return c;
         }
         return null;

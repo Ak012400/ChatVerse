@@ -272,7 +272,12 @@ public class GameHub : Hub
     //  JWT's "is_guest" claim before any mutating call.
     // ───────────────────────────────────────────────────────────────
 
-    public async Task SubmitChessMove(string slug, string san, string uci, string fenAfter)
+    public Task SubmitChessMove(string slug, string san, string uci, string fenAfter)
+        => SubmitChessMoveWithOutcome(slug, san, uci, fenAfter, null);
+
+    /// <summary>Same as SubmitChessMove, plus what the mover's chess.js saw
+    /// after the move ("stalemate"), so a stalemate ends the game as a draw.</summary>
+    public async Task SubmitChessMoveWithOutcome(string slug, string san, string uci, string fenAfter, string? outcome)
     {
         // Guests can connect to the hub and chat, but mutations are
         // strictly registered-only.
@@ -286,11 +291,25 @@ public class GameHub : Hub
         var session = await _registry.GetOrLoadAsync(slug, Context.ConnectionAborted);
         if (session is null) return;
 
-        var payload = JsonSerializer.SerializeToElement(new ChessMoveSubmit(san, uci, fenAfter));
+        var payload = JsonSerializer.SerializeToElement(new ChessMoveSubmit(san, uci, fenAfter, outcome));
         var result = await session.SubmitMoveAsync(userId, payload, Context.ConnectionAborted);
 
         await Clients.Caller.SendAsync("ChessMoveAck",
             new { accepted = result.Accepted, reason = result.Reason });
+        await FlushSessionEventsAsync(session, Context.ConnectionAborted);
+    }
+
+    /// <summary>Host picks the chess clock (3+2, 5+3, 10+5, 15+10) before
+    /// the game starts.</summary>
+    public async Task SetChessTimeControl(string slug, int minutes, int increment)
+    {
+        if (IsGuest()) return;
+        var userId = JwtService.GetUserId(Context.User!).ToString();
+        var session = await _registry.GetOrLoadAsync(slug, Context.ConnectionAborted);
+        if (session is not ChessSession chess) return;
+        var result = await chess.SetTimeControlAsync(userId, minutes, increment, Context.ConnectionAborted);
+        if (!result.Accepted)
+            await Clients.Caller.SendAsync("Error", new { message = result.Reason });
         await FlushSessionEventsAsync(session, Context.ConnectionAborted);
     }
 

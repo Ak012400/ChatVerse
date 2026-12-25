@@ -180,6 +180,12 @@ public class GhostDateHub : Hub
     public async Task<object> SubmitDecision(string dateId, bool reveal)
     {
         var meId = JwtService.GetUserId(Context.User!).ToString();
+        // Reveal / Pass is for AFTER the 30-minute chat. Deciding early (only
+        // possible through the API) could resolve the date mid-conversation.
+        var current = await _mongo.GetGhostDateByIdAsync(dateId);
+        if (current is not null && (current.UserAId == meId || current.UserBId == meId)
+            && DateTime.UtcNow < current.ExpiresAt)
+            throw new HubException("You can decide once the chat time is over.");
         var post = await _mongo.SubmitGhostDateDecisionAsync(dateId, meId, reveal);
         if (post is null) throw new HubException("Date not found or not yours.");
 
@@ -242,6 +248,8 @@ public class GhostDateHub : Hub
             theirDisplay      = revealed
                 ? (d.UserAId == viewerId ? d.UserBUsername : d.UserAUsername)
                 : "Voyager",
+            // Only after BOTH chose to reveal — lets the page offer Connect.
+            theirUserId       = revealed ? (d.UserAId == viewerId ? d.UserBId : d.UserAId) : null,
             myDecision,
             theirDecided,
             outcome           = d.Outcome,
@@ -267,6 +275,7 @@ public class GhostDateHub : Hub
             theirDisplay    = revealed
                 ? (d.UserAId == viewerId ? d.UserBUsername : d.UserAUsername)
                 : null,
+            theirUserId     = revealed ? (d.UserAId == viewerId ? d.UserBId : d.UserAId) : null,
             nextEligibleMatchAt = d.NextEligibleMatchAt,   // populated only on mutual_pass
         };
     }
@@ -283,6 +292,7 @@ public class GhostDateHub : Hub
             theirDisplay  = revealed
                 ? (d.UserAId == viewerId ? d.UserBUsername : d.UserAUsername)
                 : "Voyager",
+            theirUserId   = revealed ? (d.UserAId == viewerId ? d.UserBId : d.UserAId) : null,
         };
     }
 }

@@ -167,12 +167,13 @@ public class AiChatProvider
     {
         try
         {
-            // Gemini takes ?key=... in the URL rather than an Authorization
-            // header. Model name is config-overridable so we can swap to
-            // gemini-2.0-flash etc without a redeploy.
-            var geminiUrl =
+            // The key goes in the x-goog-api-key header, NOT the "?key=" query
+            // string: HttpClient logs every request URL at Information level,
+            // so a query-string key was printed in plain text in the server
+            // logs on every AI call. Model name is config-overridable so we
+            // can swap models without a redeploy.
+            var url =
                 $"https://generativelanguage.googleapis.com/v1beta/models/{_geminiModel}:generateContent";
-            var url = $"{geminiUrl}?key={_geminiKey}";
 
             // Split system from user/assistant turns.
             var systemText = string.Join("\n",
@@ -228,6 +229,7 @@ public class AiChatProvider
             {
                 Content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json")
             };
+            http.Headers.TryAddWithoutValidation("x-goog-api-key", _geminiKey);
 
             var res = await _http.SendAsync(http, ct);
             if (!res.IsSuccessStatusCode)

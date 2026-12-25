@@ -694,6 +694,8 @@ public sealed class ChessSession : IGameSession
                 _state.Turn = ChessColor.White;
                 _state.Result = ChessResult.InProgress;
                 _state.MoveHistory.Clear();
+                _state.TurnStartedAtUtc = null;
+                _state.ResultDetail = null;
             }
 
             _state.Participants.Remove(p);
@@ -763,6 +765,12 @@ public sealed class ChessSession : IGameSession
                 return new ActionResult(false, "Need two players seated.");
 
             _state.Status = GameStatus.Playing;
+            // Clocks start full; White's starts running now.
+            var baseMs = (long)_state.TimeBaseMinutes * 60_000;
+            _state.WhiteMs = baseMs;
+            _state.BlackMs = baseMs;
+            _state.TurnStartedAtUtc = DateTime.UtcNow;
+            _state.ResultDetail = null;
             await PersistStateUnsafeAsync();
 
             _pendingEvents.Enqueue(new ChessGameStartedEvent(BuildSnapshotUnsafe()));
@@ -800,37 +808,69 @@ public sealed class ChessSession : IGameSession
                 return new ActionResult(false, "Not your turn.");
 
             var who = _state.Turn;
+            var now = DateTime.UtcNow;
+
+            // ── Clock: the move only counts if it was made in time. A move
+            // that arrives after the flag fell loses on time (FIDE 6.9).
+            if (_state.TurnStartedAtUtc is DateTime started)
+            {
+                var spent = (long)(now - started).TotalMilliseconds;
+                var left = (who == ChessColor.White ? _state.WhiteMs : _state.BlackMs) - spent;
+                if (left <= 0)
+                {
+                    FlagUnsafe(who, now);
+                    await PersistStateUnsafeAsync();
+                    return new ActionResult(false, "Your time ran out.");
+                }
+                left += (long)_state.IncrementSeconds * 1000;   // increment after the move
+                if (who == ChessColor.White) _state.WhiteMs = left; else _state.BlackMs = left;
+            }
+
             var newMove = new ChessMove(
                 San: move.San,
                 Uci: move.Uci,
                 FenAfter: move.FenAfter,
                 By: who,
-                AtUtc: DateTime.UtcNow);
+                AtUtc: now);
             _state.MoveHistory.Add(newMove);
             _state.Fen = move.FenAfter;
             _state.Turn = who == ChessColor.White ? ChessColor.Black : ChessColor.White;
+            _state.TurnStartedAtUtc = now;
 
-            // Lightweight end-game detection from FEN. chess.js sends
-            // FEN with the move number; we don't bother reproducing
-            // checkmate detection here — clients pass a `result` field
-            // when they detect it. v2 will validate server-side.
-            // For now, detect by an explicit signal at the submit layer:
-            //   FEN trailing flag "#" in San = checkmate
-            //   FEN trailing flag "=" in San = draw offer (not in scope)
+            // ── Game end. Checkmate and stalemate come from the mover's
+            // chess.js (same trust as before: "#" on the SAN = mate). The
+            // draws that can be read straight off the positions are judged
+            // here: dead position (insufficient material), threefold
+            // repetition and the 50-move rule. Before, none of the draws
+            // ended the game — a stalemated board just sat there forever.
             ChessResult result = ChessResult.InProgress;
             string? detail = null;
             if (move.San.EndsWith("#"))
             {
                 result = who == ChessColor.White ? ChessResult.WhiteWins : ChessResult.BlackWins;
                 detail = "Checkmate";
+            }
+            else if (string.Equals(move.Outcome, "stalemate", StringComparison.OrdinalIgnoreCase))
+            { result = ChessResult.Draw; detail = "Stalemate"; }
+            else if (ChessRules.IsDeadPosition(move.FenAfter))
+            { result = ChessResult.Draw; detail = "Insufficient material"; }
+            else if (ChessRules.IsThreefold(StartingFen, _state.MoveHistory.Select(m => m.FenAfter)))
+            { result = ChessResult.Draw; detail = "Threefold repetition"; }
+            else if (ChessRules.HalfmoveClock(move.FenAfter) >= 100)
+            { result = ChessResult.Draw; detail = "50-move rule"; }
+
+            if (result != ChessResult.InProgress)
+            {
                 _state.Status = GameStatus.Ended;
+                _state.TurnStartedAtUtc = null;   // clocks stop
+                _state.ResultDetail = detail;
             }
             _state.Result = result;
 
             await PersistStateUnsafeAsync();
 
             _pendingEvents.Enqueue(new ChessMovePushedEvent(
-                new ChessMovePushed(newMove, _state.MoveHistory.Count, _state.Turn, result, detail)));
+                new ChessMovePushed(newMove, _state.MoveHistory.Count, _state.Turn, result, detail, BuildClockUnsafe())));
 
             return new ActionResult(true);
         }
@@ -856,6 +896,8 @@ public sealed class ChessSession : IGameSession
                 ? ChessResult.BlackWins
                 : ChessResult.WhiteWins;
             _state.Status = GameStatus.Ended;
+            StopClockUnsafe(DateTime.UtcNow);
+            _state.ResultDetail = "Resigned";
             await PersistStateUnsafeAsync();
 
             // Synthetic "move" so the broadcast pipeline still works.
@@ -868,17 +910,108 @@ public sealed class ChessSession : IGameSession
                     _state.MoveHistory.Count + 1,
                     _state.Turn,
                     _state.Result,
-                    "Resigned")));
+                    "Resigned",
+                    BuildClockUnsafe())));
             return new ActionResult(true);
         }
         finally { _lock.Release(); }
     }
 
+    // ───────────────────────────────────────────────────────────────
+    //  CLOCK
+    // ───────────────────────────────────────────────────────────────
+
+    /// <summary>Time controls the host can pick (minutes, increment s).</summary>
+    public static readonly (int Minutes, int Increment)[] TimeControls =
+        { (3, 2), (5, 3), (10, 5), (15, 10) };
+
+    /// <summary>Host picks the clock before the game starts.</summary>
+    public async Task<ActionResult> SetTimeControlAsync(string userId, int minutes, int increment, CancellationToken ct)
+    {
+        await EnsureInitialisedAsync(ct);
+        await _lock.WaitAsync(ct);
+        try
+        {
+            if (userId != _meta.HostUserId)
+                return new ActionResult(false, "Only the host can set the clock.");
+            if (_state.Status == GameStatus.Playing)
+                return new ActionResult(false, "The clock is set before the game starts.");
+            if (!TimeControls.Contains((minutes, increment)))
+                return new ActionResult(false, "Pick 3+2, 5+3, 10+5 or 15+10.");
+            _state.TimeBaseMinutes = minutes;
+            _state.IncrementSeconds = increment;
+            await PersistStateUnsafeAsync();
+            _pendingEvents.Enqueue(new ChessSeatChangedEvent(BuildSnapshotUnsafe()));
+            return new ActionResult(true, $"Clock set to {minutes}+{increment}.");
+        }
+        finally { _lock.Release(); }
+    }
+
+    /// <summary>Freeze both clocks (game over): charge the side to move
+    /// for the time they used. Caller holds _lock.</summary>
+    private void StopClockUnsafe(DateTime now)
+    {
+        if (_state.TurnStartedAtUtc is not DateTime started) return;
+        var spent = (long)(now - started).TotalMilliseconds;
+        if (_state.Turn == ChessColor.White) _state.WhiteMs = Math.Max(0, _state.WhiteMs - spent);
+        else _state.BlackMs = Math.Max(0, _state.BlackMs - spent);
+        _state.TurnStartedAtUtc = null;
+    }
+
+    /// <summary>
+    /// A flag fell. FIDE 6.9: the player whose time ran out loses — unless
+    /// the opponent couldn't checkmate by any series of legal moves (bare
+    /// king, or king + one bishop/knight), then it's a draw. Caller holds _lock.
+    /// </summary>
+    private void FlagUnsafe(ChessColor flagged, DateTime now)
+    {
+        if (flagged == ChessColor.White) _state.WhiteMs = 0; else _state.BlackMs = 0;
+        _state.TurnStartedAtUtc = null;
+        _state.Status = GameStatus.Ended;
+        var opponent = flagged == ChessColor.White ? ChessColor.Black : ChessColor.White;
+        string score;
+        if (!ChessRules.CanMate(_state.Fen, opponent))
+        {
+            _state.Result = ChessResult.Draw;
+            _state.ResultDetail = "Time out vs insufficient material";
+            score = "½-½";
+        }
+        else
+        {
+            _state.Result = opponent == ChessColor.White ? ChessResult.WhiteWins : ChessResult.BlackWins;
+            _state.ResultDetail = "Time out";
+            score = opponent == ChessColor.White ? "1-0" : "0-1";
+        }
+        // Same "synthetic move" shape resign uses, so every client already
+        // knows how to show the end of the game.
+        _pendingEvents.Enqueue(new ChessMovePushedEvent(new ChessMovePushed(
+            new ChessMove(score, score, _state.Fen, flagged, now),
+            _state.MoveHistory.Count + 1,
+            _state.Turn,
+            _state.Result,
+            _state.ResultDetail,
+            BuildClockUnsafe())));
+    }
+
     public async Task<bool> TickAsync(DateTime nowUtc, CancellationToken ct)
     {
-        // No time controls in v1 — nothing to advance on a clock tick.
-        await Task.CompletedTask;
-        return false;
+        // The flag falls on the server even if the player never moves
+        // again (walked away, or sat thinking until zero).
+        if (!_initialised || _state.Status != GameStatus.Playing || _state.TurnStartedAtUtc is null)
+            return false;
+        await _lock.WaitAsync(ct);
+        try
+        {
+            if (_state.Status != GameStatus.Playing || _state.TurnStartedAtUtc is not DateTime started)
+                return false;
+            var left = (_state.Turn == ChessColor.White ? _state.WhiteMs : _state.BlackMs)
+                       - (long)(nowUtc - started).TotalMilliseconds;
+            if (left > 0) return false;
+            FlagUnsafe(_state.Turn, nowUtc);
+            await PersistStateUnsafeAsync();
+            return true;
+        }
+        finally { _lock.Release(); }
     }
 
     // ───────────────────────────────────────────────────────────────
@@ -976,7 +1109,23 @@ public sealed class ChessSession : IGameSession
         WhitePlayerId: _state.WhitePlayerId,
         WhitePlayerName: _state.WhitePlayerName,
         BlackPlayerId: _state.BlackPlayerId,
-        BlackPlayerName: _state.BlackPlayerName);
+        BlackPlayerName: _state.BlackPlayerName,
+        Clock: BuildClockUnsafe(),
+        ResultDetail: _state.ResultDetail);
+
+    private ChessClockDto BuildClockUnsafe()
+    {
+        // In the lobby, show the full time of the chosen control.
+        var full = (long)_state.TimeBaseMinutes * 60_000;
+        var inLobby = _state.Status == GameStatus.Lobby;
+        return new ChessClockDto(
+            BaseMinutes: _state.TimeBaseMinutes,
+            IncrementSeconds: _state.IncrementSeconds,
+            WhiteMs: inLobby ? full : _state.WhiteMs,
+            BlackMs: inLobby ? full : _state.BlackMs,
+            TurnStartedAtUtc: _state.TurnStartedAtUtc,
+            ServerNowUtc: DateTime.UtcNow);
+    }
 
     private GameRoomDto BuildRoomDtoUnsafe() => new(
         Slug: Slug,
@@ -1046,6 +1195,17 @@ public sealed class ChessSession : IGameSession
         /// <summary>Users who were once approved — auto-admit on
         /// reconnect without re-prompting the host.</summary>
         public HashSet<string> ApprovedUserIds { get; set; } = new();
+
+        // ── Clock (rapid 10+5 unless the host picks another) ──
+        public int TimeBaseMinutes { get; set; } = 10;
+        public int IncrementSeconds { get; set; } = 5;
+        /// <summary>Time left for each side at TurnStartedAtUtc.</summary>
+        public long WhiteMs { get; set; } = 600_000;
+        public long BlackMs { get; set; } = 600_000;
+        /// <summary>When the side to move's clock started running; null
+        /// while not playing (lobby / game over).</summary>
+        public DateTime? TurnStartedAtUtc { get; set; }
+        public string? ResultDetail { get; set; }
     }
 
     public sealed class ParticipantState

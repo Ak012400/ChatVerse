@@ -67,6 +67,49 @@ public class GhostRoomHub : Hub
         _logger = logger;
     }
 
+    // Which ghost rooms each connection is in, and how many tabs each user
+    // has open per room — so closing the last tab marks the voyager as gone.
+    // It used to stay "in the room" forever, and the matchmaker could pair
+    // someone who had already left.
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, System.Collections.Concurrent.ConcurrentDictionary<string, byte>> ConnRooms = new();
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, int> RoomUserTabs = new();
+    private static string RoomUserKey(string roomId, string userId) => $"{roomId}|{userId}";
+
+    private void TrackJoin(string roomId, string userId)
+    {
+        var rooms = ConnRooms.GetOrAdd(Context.ConnectionId, _ => new());
+        if (rooms.TryAdd(roomId, 0))
+            RoomUserTabs.AddOrUpdate(RoomUserKey(roomId, userId), 1, (_, n) => n + 1);
+    }
+
+    /// <summary>Returns true when that was the user's last tab in the room.</summary>
+    private static bool TrackLeave(string connectionId, string roomId, string userId)
+    {
+        if (!ConnRooms.TryGetValue(connectionId, out var rooms) || !rooms.TryRemove(roomId, out _)) return false;
+        var key = RoomUserKey(roomId, userId);
+        var left = RoomUserTabs.AddOrUpdate(key, 0, (_, n) => Math.Max(0, n - 1));
+        if (left == 0) RoomUserTabs.TryRemove(new KeyValuePair<string, int>(key, 0));
+        return left == 0;
+    }
+
+    public override async Task OnDisconnectedAsync(Exception? exception)
+    {
+        var meId = Context.UserIdentifier;
+        if (!string.IsNullOrEmpty(meId) && ConnRooms.TryRemove(Context.ConnectionId, out var rooms))
+        {
+            foreach (var roomId in rooms.Keys)
+            {
+                var key = RoomUserKey(roomId, meId);
+                var left = RoomUserTabs.AddOrUpdate(key, 0, (_, n) => Math.Max(0, n - 1));
+                if (left > 0) continue;
+                RoomUserTabs.TryRemove(new KeyValuePair<string, int>(key, 0));
+                try { await _mongo.MarkVoyagerLeftAsync(roomId, meId); }
+                catch (Exception ex) { _logger.LogDebug(ex, "Ghost room disconnect cleanup failed"); }
+            }
+        }
+        await base.OnDisconnectedAsync(exception);
+    }
+
     private static string RoomGroup(string roomId) => $"ghost:{roomId}";
     private static string MatchmakerGroup(string roomId) => $"ghost-mm:{roomId}";
     private static string PairGroup(string pairId) => $"ghost-pair:{pairId}";
@@ -124,7 +167,21 @@ public class GhostRoomHub : Hub
         }
 
         var meId = JwtService.GetUserId(Context.User!).ToString();
+
+        // The matchmaker's capacity (4–12) is enforced: a newcomer is let in
+        // only while there's room. People already inside (or coming back
+        // after a reload) are never turned away.
+        if (!isMatchmaker)
+        {
+            var active = await _mongo.GetActiveVoyagersAsync(roomId, ct);
+            var alreadyIn = active.Any(v => v.UserId == meId);
+            var guests = active.Count(v => v.UserId != room.HostUserId);
+            if (!alreadyIn && guests >= config.MaxVoyagers)
+                throw new HubException("This ghost room is full right now.");
+        }
+
         var voyager = await _mongo.GetOrCreateVoyagerAsync(roomId, meId, ct);
+        TrackJoin(roomId, meId);
 
         await Groups.AddToGroupAsync(Context.ConnectionId, RoomGroup(roomId), ct);
         if (isMatchmaker)
@@ -146,6 +203,7 @@ public class GhostRoomHub : Hub
     {
         var ct = Context.ConnectionAborted;
         var meId = JwtService.GetUserId(Context.User!).ToString();
+        TrackLeave(Context.ConnectionId, roomId, meId);
         await _mongo.MarkVoyagerLeftAsync(roomId, meId, ct);
         await Groups.RemoveFromGroupAsync(Context.ConnectionId, RoomGroup(roomId), ct);
         await Groups.RemoveFromGroupAsync(Context.ConnectionId, MatchmakerGroup(roomId), ct);
@@ -210,7 +268,9 @@ public class GhostRoomHub : Hub
         var trimmedName = (realName ?? "").Trim();
         if (trimmedName.Length == 0 || trimmedName.Length > MaxNameChars)
             throw new HubException("Real name 1-80 chars required.");
-        if (age < 13 || age > 120) throw new HubException("Age 13-120 required.");
+        // Ghost dating pairs strangers for a date — adults only. (This used
+        // to accept 13+, which let minors be paired with adults.)
+        if (age < 18 || age > 120) throw new HubException("You must be 18 or older to be paired.");
         var g = (gender ?? "").Trim().ToLowerInvariant();
         if (!AllowedGenders.Contains(g)) throw new HubException("Gender male/female/other.");
         var ii = (interestedIn ?? "any").Trim().ToLowerInvariant();
@@ -245,10 +305,12 @@ public class GhostRoomHub : Hub
         if (cfg is not null && cfg.AutoPair)
         {
             var pending = await _mongo.GetPendingGhostNominationsForMatchmakerAsync(roomId, ct);
-            // Exclude self — we want a DIFFERENT user.
+            var here = (await _mongo.GetActiveVoyagersAsync(roomId, ct)).Select(v => v.UserId).ToHashSet();
+            // Exclude self — we want a DIFFERENT user, who is still here.
             var partner = pending.FirstOrDefault(p =>
                 !string.Equals(p.UserId, meId, StringComparison.OrdinalIgnoreCase) &&
-                !string.Equals(p.Id, inserted.Id, StringComparison.OrdinalIgnoreCase));
+                !string.Equals(p.Id, inserted.Id, StringComparison.OrdinalIgnoreCase) &&
+                here.Contains(p.UserId));
             if (partner is not null)
             {
                 var room = await _mongo.GetMehfilRoomByIdAsync(roomId, ct);
@@ -317,6 +379,9 @@ public class GhostRoomHub : Hub
             throw new HubException("Nominations already resolved.");
         if (string.Equals(a.UserId, b.UserId, StringComparison.OrdinalIgnoreCase))
             throw new HubException("Cannot pair voyager with themselves.");
+        var here = (await _mongo.GetActiveVoyagersAsync(roomId, ct)).Select(v => v.UserId).ToHashSet();
+        if (!here.Contains(a.UserId) || !here.Contains(b.UserId))
+            throw new HubException("One of them has left the room.");
 
         var pair = await CreatePairAsync(roomId, a, b, ct);
 
@@ -343,6 +408,9 @@ public class GhostRoomHub : Hub
         RequireMatchmaker(isMatchmaker);
 
         var nominations = await _mongo.GetPendingGhostNominationsForMatchmakerAsync(roomId, ct);
+        // Only people still in the room (a reload brings you back in).
+        var here = (await _mongo.GetActiveVoyagersAsync(roomId, ct)).Select(v => v.UserId).ToHashSet();
+        nominations = nominations.Where(n => here.Contains(n.UserId)).ToList();
         if (nominations.Count < 2) return 0;
 
         // Shuffle Fisher-Yates.

@@ -143,6 +143,12 @@ public class PersonaHub : Hub
         if (recipientPersona.Date != today)
             throw new HubException("That persona expired. Find a fresh one in Discover.");
 
+        // A block (either way) holds behind the mask too. Same wording as a
+        // missing persona, so it doesn't tell anyone who's behind it.
+        if (await _mongo.IsBlockedAsync(recipientPersona.UserId, meId)
+            || await _mongo.IsBlockedAsync(meId, recipientPersona.UserId))
+            throw new HubException("That persona has drifted away.");
+
         var msg = new PersonaMessage
         {
             SenderRealUserId  = meId,

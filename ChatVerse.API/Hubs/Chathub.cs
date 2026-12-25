@@ -656,8 +656,31 @@ public class ChatHub : Hub
             return;
         }
 
-        var partnerUserId = await _redis.DequeueForChatMatchAsync();
-        if (partnerUserId != null && partnerUserId != currentUserId)
+        // Take the first waiting person we're ALLOWED to meet: never someone
+        // either of you blocked (they could be matched again and again), and
+        // not the person you just skipped. Anyone passed over goes back to
+        // the front of the queue in the same order.
+        string? partnerUserId = null;
+        var passedOver = new List<string>();
+        for (var tries = 0; tries < 15; tries++)
+        {
+            var candidate = await _redis.DequeueForChatMatchAsync();
+            if (candidate is null) break;
+            if (candidate == currentUserId) continue;   // stale copy of myself
+            if (await _mongo.IsBlockedAsync(currentUserId, candidate)
+                || await _mongo.IsBlockedAsync(candidate, currentUserId)
+                || await _redis.KeyExistsAsync(RecentPairKey(currentUserId, candidate)))
+            {
+                passedOver.Add(candidate);
+                continue;
+            }
+            partnerUserId = candidate;
+            break;
+        }
+        for (var i = passedOver.Count - 1; i >= 0; i--)
+            await _redis.RequeueFrontForChatMatchAsync(passedOver[i]);
+
+        if (partnerUserId != null)
         {
             var randomRoomId = Guid.NewGuid().ToString();
 
@@ -701,6 +724,11 @@ public class ChatHub : Hub
     // the partner the matchmaker actually paired you with.
     private static string MatchPartnerKey(string userId) => $"match:partner:{userId}";
     private static readonly TimeSpan MatchPairTtl = TimeSpan.FromHours(4);
+    /// <summary>Set when a random call ends — for a short while the same two
+    /// people aren't paired again ("Skip" kept landing on the same person).</summary>
+    private static string RecentPairKey(string a, string b) =>
+        string.CompareOrdinal(a, b) <= 0 ? $"match:recent:{a}:{b}" : $"match:recent:{b}:{a}";
+    private static readonly TimeSpan RecentPairTtl = TimeSpan.FromSeconds(90);
 
     private async Task<bool> IsMatchedWithAsync(string partnerId)
     {
@@ -734,6 +762,7 @@ public class ChatHub : Hub
     public async Task EndMatch(string partnerId)
     {
         if (!await IsMatchedWithAsync(partnerId)) return;
+        await _redis.SetStringAsync(RecentPairKey(Context.UserIdentifier!, partnerId), "1", RecentPairTtl);
         // Unpair both sides so a later relay can't reach the old partner.
         await _redis.DeleteKeyAsync(MatchPartnerKey(Context.UserIdentifier!));
         if (await _redis.GetStringAsync(MatchPartnerKey(partnerId)) == Context.UserIdentifier)

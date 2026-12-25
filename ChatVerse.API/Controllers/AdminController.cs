@@ -311,6 +311,10 @@ public class AdminTestTriggersController : ControllerBase
     public async Task<IActionResult> ForcePyaarFormation(CancellationToken ct)
     {
         if (!IsAdmin()) return Forbid();
+        // A second live show next to a running one confused every "the live
+        // show" lookup (couples, votes, spectators) — refuse instead.
+        if (await _mongo.GetActivePyaarShowAsync() is not null)
+            return Conflict(new { ok = false, error = "A PYAAR LIVE show is already live." });
         try
         {
             await _pyaar.ForceFormationNowAsync(ct);
