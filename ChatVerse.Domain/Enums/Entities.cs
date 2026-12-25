@@ -255,6 +255,29 @@ public class Room
     public DateTime CreatedAt { get; set; }
 }
 
+/// <summary>
+/// Entry ticket for a USER-CREATED chat room. Nobody but the creator gets in
+/// until the creator approves their request. Seeded public rooms (no
+/// creator) don't use this. One row per (room, user); unique index.
+/// </summary>
+public class RoomMember
+{
+    [BsonId]
+    [BsonRepresentation(BsonType.ObjectId)]
+    public string? Id { get; set; }
+
+    public string RoomSlug { get; set; } = default!;
+    public string UserId { get; set; } = default!;
+    public string Username { get; set; } = default!;
+
+    /// <summary>"pending" | "approved" | "declined"</summary>
+    public string Status { get; set; } = "pending";
+
+    public DateTime RequestedAt { get; set; }
+    public DateTime? DecidedAt { get; set; }
+    public string? DecidedBy { get; set; }
+}
+
 public class RoomStats
 {
     public int TotalMessages { get; set; } = 0;

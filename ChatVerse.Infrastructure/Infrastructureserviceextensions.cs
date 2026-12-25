@@ -46,11 +46,15 @@ public static class InfrastructureServiceExtensions
                 mongoDbName
             ));
 
-        // ── Upstash Redis ─────────────────────────────────────
-        //  IConnectionMultiplexer is registered in Program.cs (with proper
-        //  Upstash rediss:// URI parsing). Registering here too would just
-        //  be overwritten — keeping a single source of truth for that.
-        services.AddScoped<RedisService>();
+        // ── Redis ─────────────────────────────────────────────
+        //  IConnectionMultiplexer is registered in Program.cs. RedisService
+        //  is a stateless wrapper over that shared multiplexer, so it is a
+        //  SINGLETON: several singletons (GameSessionRegistry,
+        //  GameTickerService, RollingQuizService) depend on it, and a scoped
+        //  registration made them captive dependencies — the app refused to
+        //  start in Development (scope validation) and only ran in
+        //  Production because that check is off there.
+        services.AddSingleton<RedisService>();
 
         // ── User-state cache (trust score + age verified) ─────
         //  Read by hubs and controllers instead of JWT claims so bans
@@ -82,6 +86,16 @@ public static class InfrastructureServiceExtensions
         // SDK manages its own HttpClient internally — register as plain
         // singleton (config + secret are immutable for the process).
         services.AddSingleton<CloudinaryService>();
+
+        // ── Razorpay (subscription orders + webhook signatures) ──────
+        // Its registration was dropped in an earlier refactor, so
+        // BillingController couldn't be constructed and EVERY
+        // /api/billing/* call (plans, subscription, order, webhook)
+        // returned 500 — the Pricing page was broken.
+        services.AddHttpClient<ChatVerse.Infrastructure.ExternalServices.Razorpay.RazorpayService>(c =>
+        {
+            c.Timeout = TimeSpan.FromSeconds(15);
+        });
 
         // ── Spotify oEmbed (Music Lounge metadata) ────────────────────
         // Typed HttpClient so its timeout doesn't bleed into other

@@ -1,4 +1,5 @@
 ﻿using ChatVerse.API.Extensions;
+using ChatVerse.API.Services;
 using ChatVerse.Domain.Constants;
 using ChatVerse.Domain.Enums;
 using ChatVerse.Infrastructure.Persistence.PostgreSQL;
@@ -129,8 +130,8 @@ public class AuthController : ControllerBase
             return BadRequest(ApiResponse.Fail("Invalid email address"));
         if (req.Password.Length < 8)
             return BadRequest(ApiResponse.Fail("Password must be at least 8 characters"));
-        if (string.IsNullOrWhiteSpace(req.Username) || req.Username.Length < 3)
-            return BadRequest(ApiResponse.Fail("Username must be at least 3 characters"));
+        if (UsernameRules.Problem(req.Username) is { } usernameProblem)
+            return BadRequest(ApiResponse.Fail(usernameProblem));
 
         // Best-effort fast fail — the proc's UNIQUE constraint is the
         // real guarantee, but checking up front avoids wasting an OTP

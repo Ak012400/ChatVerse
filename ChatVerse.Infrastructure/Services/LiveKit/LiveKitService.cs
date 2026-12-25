@@ -9,7 +9,7 @@ public class LiveKitService
     private readonly string _apiKey;
     private readonly string _apiSecret;
     private readonly string _serverUrl;
-    private readonly RoomServiceClient _roomClient;
+    private readonly Lazy<RoomServiceClient?> _room;
     private readonly ILogger<LiveKitService> _logger;
 
     public LiveKitService(IConfiguration config, ILogger<LiveKitService> logger)
@@ -17,9 +17,20 @@ public class LiveKitService
         _apiKey = config["LiveKit:ApiKey"]!;
         _apiSecret = config["LiveKit:ApiSecret"]!;
         _serverUrl = config["LiveKit:ServerUrl"]!;
-        _roomClient = new RoomServiceClient(_serverUrl, _apiKey, _apiSecret);
         _logger = logger;
+        // Built lazily and fault-tolerant: a bad LiveKit config (e.g. a too
+        // short secret) used to throw HERE, which made every hub that
+        // injects this service (Mehfil, PYAAR LIVE…) fail to open at all —
+        // chat included. Now only the audio/video calls fail.
+        _room = new Lazy<RoomServiceClient?>(() =>
+        {
+            try { return new RoomServiceClient(_serverUrl, _apiKey, _apiSecret); }
+            catch (Exception ex) { _logger.LogError(ex, "LiveKit RoomServiceClient could not be created — check LiveKit settings"); return null; }
+        });
     }
+
+    private RoomServiceClient _roomClient =>
+        _room.Value ?? throw new InvalidOperationException("LiveKit is not configured correctly.");
 
     // ============================================================
     //  GenerateToken
@@ -72,6 +83,37 @@ public class LiveKitService
         catch (Exception ex)
         {
             _logger.LogError(ex, "Failed to create LiveKit room: {RoomName}", roomName);
+            return false;
+        }
+    }
+
+    // ============================================================
+    //  SetCanPublishAsync
+    //  Grant / revoke a connected participant's right to publish
+    //  (open their mic) WITHOUT a reconnect. Revoking makes LiveKit
+    //  unpublish their tracks immediately. Returns false if they are
+    //  not connected right now (their next token decides then).
+    // ============================================================
+    public async Task<bool> SetCanPublishAsync(string roomName, string identity, bool canPublish)
+    {
+        try
+        {
+            await _roomClient.UpdateParticipant(new UpdateParticipantRequest
+            {
+                Room = roomName,
+                Identity = identity,
+                Permission = new ParticipantPermission
+                {
+                    CanPublish = canPublish,
+                    CanSubscribe = true,
+                    CanPublishData = true,
+                },
+            });
+            return true;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "UpdateParticipant {Identity} in {Room} failed (probably not connected)", identity, roomName);
             return false;
         }
     }

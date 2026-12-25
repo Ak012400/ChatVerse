@@ -18,6 +18,8 @@ public partial class MongoService
     // Typed collections
     private IMongoCollection<Message> Messages => _db.GetCollection<Message>(MongoCollections.Messages);
     private IMongoCollection<Room> Rooms => _db.GetCollection<Room>(MongoCollections.Rooms);
+    // Who may enter a user-created room (owner approval).
+    private IMongoCollection<RoomMember> RoomMembers => _db.GetCollection<RoomMember>(MongoCollections.RoomMembers);
     private IMongoCollection<ModerationLog> ModerationLogs => _db.GetCollection<ModerationLog>(MongoCollections.ModerationLogs);
     private IMongoCollection<VideoSession> VideoSessions => _db.GetCollection<VideoSession>(MongoCollections.VideoSessions);
     private IMongoCollection<DmMessage> DmMessages => _db.GetCollection<DmMessage>(MongoCollections.DmMessages);
@@ -553,6 +555,121 @@ public partial class MongoService
     {
         var filter = Builders<Room>.Filter.Eq(r => r.InviteToken, token);
         return await Rooms.Find(filter).FirstOrDefaultAsync();
+    }
+
+    // ─── Room membership (owner approval for user-created rooms) ──
+
+    private static int _roomMemberIndexEnsured;
+
+    private async Task EnsureRoomMemberIndexAsync()
+    {
+        if (Interlocked.CompareExchange(ref _roomMemberIndexEnsured, 1, 0) != 0) return;
+        try
+        {
+            await RoomMembers.Indexes.CreateManyAsync(new[]
+            {
+                new CreateIndexModel<RoomMember>(
+                    Builders<RoomMember>.IndexKeys.Ascending(m => m.RoomSlug).Ascending(m => m.UserId),
+                    new CreateIndexOptions { Unique = true, Name = "uniq_room_user" }),
+                new CreateIndexModel<RoomMember>(
+                    Builders<RoomMember>.IndexKeys.Ascending(m => m.UserId).Ascending(m => m.Status),
+                    new CreateIndexOptions { Name = "user_status" }),
+            });
+        }
+        catch
+        {
+            Interlocked.Exchange(ref _roomMemberIndexEnsured, 0);   // retry next call
+        }
+    }
+
+    public async Task<RoomMember?> GetRoomMemberAsync(string roomSlug, string userId)
+    {
+        await EnsureRoomMemberIndexAsync();
+        return await RoomMembers.Find(m => m.RoomSlug == roomSlug && m.UserId == userId).FirstOrDefaultAsync();
+    }
+
+    /// <summary>Ask to enter. Creates a pending request, re-opens a declined
+    /// one, and leaves an approved membership untouched. Returns the row
+    /// as it is after the call.</summary>
+    public async Task<RoomMember> RequestRoomJoinAsync(string roomSlug, string userId, string username)
+    {
+        await EnsureRoomMemberIndexAsync();
+        var now = DateTime.UtcNow;
+        var filter = Builders<RoomMember>.Filter.And(
+            Builders<RoomMember>.Filter.Eq(m => m.RoomSlug, roomSlug),
+            Builders<RoomMember>.Filter.Eq(m => m.UserId, userId),
+            Builders<RoomMember>.Filter.Ne(m => m.Status, "approved"));
+        var update = Builders<RoomMember>.Update
+            .Set(m => m.Status, "pending")
+            .Set(m => m.Username, username)
+            .Set(m => m.RequestedAt, now)
+            .Set(m => m.DecidedAt, null)
+            .Set(m => m.DecidedBy, null)
+            .SetOnInsert(m => m.RoomSlug, roomSlug)
+            .SetOnInsert(m => m.UserId, userId);
+        try
+        {
+            return await RoomMembers.FindOneAndUpdateAsync(filter, update,
+                new FindOneAndUpdateOptions<RoomMember> { IsUpsert = true, ReturnDocument = ReturnDocument.After });
+        }
+        catch (MongoCommandException ex) when (ex.Code == 11000)
+        {
+            // Already approved (the filter skipped it and the upsert hit the
+            // unique index) — return the existing approved row.
+            return (await GetRoomMemberAsync(roomSlug, userId))!;
+        }
+    }
+
+    /// <summary>Mark a member approved directly (the creator, or a user who
+    /// was already in the room before approvals existed).</summary>
+    public async Task UpsertApprovedRoomMemberAsync(string roomSlug, string userId, string username, string? decidedBy)
+    {
+        await EnsureRoomMemberIndexAsync();
+        var now = DateTime.UtcNow;
+        await RoomMembers.UpdateOneAsync(
+            m => m.RoomSlug == roomSlug && m.UserId == userId,
+            Builders<RoomMember>.Update
+                .Set(m => m.Status, "approved")
+                .Set(m => m.Username, username)
+                .Set(m => m.DecidedAt, now)
+                .Set(m => m.DecidedBy, decidedBy)
+                .SetOnInsert(m => m.RequestedAt, now),
+            new UpdateOptions { IsUpsert = true });
+    }
+
+    /// <summary>Owner decision on a PENDING request. Returns the updated row,
+    /// or null if there was no pending request (already decided / never asked).</summary>
+    public async Task<RoomMember?> DecideRoomJoinAsync(string roomSlug, string userId, bool approve, string ownerId)
+    {
+        await EnsureRoomMemberIndexAsync();
+        return await RoomMembers.FindOneAndUpdateAsync(
+            m => m.RoomSlug == roomSlug && m.UserId == userId && m.Status == "pending",
+            Builders<RoomMember>.Update
+                .Set(m => m.Status, approve ? "approved" : "declined")
+                .Set(m => m.DecidedAt, DateTime.UtcNow)
+                .Set(m => m.DecidedBy, ownerId),
+            new FindOneAndUpdateOptions<RoomMember> { ReturnDocument = ReturnDocument.After });
+    }
+
+    public async Task<List<RoomMember>> GetPendingRoomRequestsAsync(string roomSlug)
+    {
+        await EnsureRoomMemberIndexAsync();
+        return await RoomMembers.Find(m => m.RoomSlug == roomSlug && m.Status == "pending")
+            .SortBy(m => m.RequestedAt).Limit(100).ToListAsync();
+    }
+
+    public async Task<List<string>> GetApprovedRoomSlugsAsync(string userId)
+    {
+        await EnsureRoomMemberIndexAsync();
+        return await RoomMembers.Find(m => m.UserId == userId && m.Status == "approved")
+            .Project(m => m.RoomSlug).ToListAsync();
+    }
+
+    /// <summary>Owner removes someone (or a member leaves for good).</summary>
+    public async Task<bool> RemoveRoomMemberAsync(string roomSlug, string userId)
+    {
+        var r = await RoomMembers.DeleteOneAsync(m => m.RoomSlug == roomSlug && m.UserId == userId);
+        return r.DeletedCount == 1;
     }
 
     /// <summary>
@@ -2082,6 +2199,12 @@ public partial class MongoService
             .SortBy(m => m.CreatedAt)
             .Limit(limit)
             .ToListAsync();
+    }
+
+    public async Task<LoveTrianglePairMessage?> GetLoveTrianglePairMessageAsync(string messageId)
+    {
+        if (!ObjectId.TryParse(messageId, out _)) return null;
+        return await LoveTrianglePairMessages.Find(m => m.Id == messageId).FirstOrDefaultAsync();
     }
 
     public async Task<LoveTrianglePairMessage?> ToggleLoveTriangleExcerptAsync(

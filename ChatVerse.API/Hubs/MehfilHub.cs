@@ -42,19 +42,25 @@ public class MehfilHub : Hub
     private readonly IHubContext<MehfilHub> _hubCtx;
     private readonly ILogger<MehfilHub> _logger;
     private readonly ChatVerse.API.Moderation.EventChatModerator _chatModerator;
+    private readonly ChatVerse.API.Services.Mehfil.VoiceStageService _voice;
+    private readonly ChatVerse.Infrastructure.Services.LiveKit.LiveKitService _liveKit;
 
     public MehfilHub(
         MongoService mongo,
         TokenLedgerService tokens,
         IHubContext<MehfilHub> hubCtx,
         ILogger<MehfilHub> logger,
-        ChatVerse.API.Moderation.EventChatModerator chatModerator)
+        ChatVerse.API.Moderation.EventChatModerator chatModerator,
+        ChatVerse.API.Services.Mehfil.VoiceStageService voice,
+        ChatVerse.Infrastructure.Services.LiveKit.LiveKitService liveKit)
     {
         _mongo = mongo;
         _tokens = tokens;
         _hubCtx = hubCtx;
         _logger = logger;
         _chatModerator = chatModerator;
+        _voice = voice;
+        _liveKit = liveKit;
     }
 
     private static string RoomGroup(string roomId) => $"mehfil:{roomId}";
@@ -68,8 +74,33 @@ public class MehfilHub : Hub
     private static readonly System.Collections.Concurrent.ConcurrentDictionary<
         string, System.Collections.Concurrent.ConcurrentDictionary<string, byte>> ConnectionRooms = new();
 
+    // Voice stages each connection opened — a speaker who closes the tab
+    // must free their slot, or ghost speakers would fill the cap.
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<
+        string, System.Collections.Concurrent.ConcurrentDictionary<string, byte>> VoiceConnectionRooms = new();
+
     public override async Task OnDisconnectedAsync(Exception? exception)
     {
+        if (VoiceConnectionRooms.TryRemove(Context.ConnectionId, out var voiceRooms) && !voiceRooms.IsEmpty)
+        {
+            var uid = JwtService.GetUserId(Context.User!).ToString();
+            foreach (var rid in voiceRooms.Keys)
+            {
+                try
+                {
+                    var wasSpeaker = await _voice.RemoveSpeakerAsync(rid, uid);
+                    await _voice.LowerHandAsync(rid, uid);
+                    var r = await _mongo.GetMehfilRoomByIdAsync(rid);
+                    if (r is not null && r.Status == "live") await BroadcastVoiceAsync(r);
+                    if (wasSpeaker)
+                        await _liveKit.SetCanPublishAsync(ChatVerse.API.Services.Mehfil.VoiceStageService.LiveKitRoom(rid), uid, false);
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogWarning(ex, "Voice stage cleanup on disconnect failed for room {RoomId}", rid);
+                }
+            }
+        }
         if (ConnectionRooms.TryRemove(Context.ConnectionId, out var rooms) && !rooms.IsEmpty)
         {
             var meId = JwtService.GetUserId(Context.User!).ToString();
@@ -223,9 +254,121 @@ public class MehfilHub : Hub
         if (room.HostUserId != meId) throw new HubException("Only the host can end.");
         if (room.Status != "live") throw new HubException("Mehfil isn't live.");
         await _mongo.UpdateMehfilRoomStatusAsync(roomId, "ended", setEndedAt: true);
+        await _voice.ClearAsync(roomId);   // voice stage closes with the room
         var fresh = await _mongo.GetMehfilRoomByIdAsync(roomId);
         await _hubCtx.Clients.Group(RoomGroup(roomId)).SendAsync("RoomEnded", ToCardDto(fresh!));
         return ToCardDto(fresh!);
+    }
+
+    // ─── Voice Room stage (many speakers, host-capped) ──────────
+
+    private async Task<(MehfilRoom room, string meId, string meName, bool isHost)> VoiceRoomAsync(string roomId)
+    {
+        var meId = JwtService.GetUserId(Context.User!).ToString();
+        var meName = JwtService.GetUsername(Context.User!);
+        var room = await _mongo.GetMehfilRoomByIdAsync(roomId)
+            ?? throw new HubException("Mehfil not found.");
+        if (room.TemplateKind != "podcast") throw new HubException("This room has no voice stage.");
+        if (room.Status != "live") throw new HubException("The voice stage opens when the room is live.");
+        return (room, meId, meName, room.HostUserId == meId);
+    }
+
+    private static object VoiceStateDto(ChatVerse.API.Services.Mehfil.VoiceStage s, MehfilRoom room) => new
+    {
+        roomId     = room.Id,
+        speakerCap = s.SpeakerCap,
+        maxCap     = ChatVerse.API.Services.Mehfil.VoiceStageService.MaxCap,
+        host       = new { userId = room.HostUserId, username = room.HostUsername },
+        speakers   = s.Speakers.Select(x => new { x.UserId, x.Username, x.Since }),
+        hands      = s.Hands.OrderBy(h => h.RaisedAt).Select(h => new { h.UserId, h.Username, h.RaisedAt }),
+    };
+
+    private async Task BroadcastVoiceAsync(MehfilRoom room)
+    {
+        var s = await _voice.GetOrCreateAsync(room.Id!);
+        await _hubCtx.Clients.Group(RoomGroup(room.Id!)).SendAsync("VoiceStateChanged", VoiceStateDto(s, room));
+    }
+
+    /// <summary>LiveKit credentials + stage state. Host and approved
+    /// speakers may publish; everyone else listens.</summary>
+    public async Task<object> JoinVoice(string roomId)
+    {
+        var (room, meId, meName, isHost) = await VoiceRoomAsync(roomId);
+        var s = await _voice.GetOrCreateAsync(roomId);
+        await Groups.AddToGroupAsync(Context.ConnectionId, RoomGroup(roomId));
+        VoiceConnectionRooms.GetOrAdd(Context.ConnectionId, _ => new()).TryAdd(roomId, 0);
+        var canPublish = isHost || s.Speakers.Any(x => x.UserId == meId);
+        var lk = ChatVerse.API.Services.Mehfil.VoiceStageService.LiveKitRoom(roomId);
+        await _liveKit.CreateRoomAsync(lk, emptyTimeoutSeconds: 600, maxParticipants: Math.Max(room.MaxAudience + 10, 50));
+        return new
+        {
+            livekit = new
+            {
+                roomName  = lk,
+                serverUrl = _liveKit.GetServerUrl(),
+                token     = _liveKit.GenerateToken(lk, meId, meName, canPublish, canSubscribe: true),
+                canPublish,
+            },
+            state = VoiceStateDto(s, room),
+        };
+    }
+
+    public async Task<object> RaiseHand(string roomId)
+    {
+        var (room, meId, meName, isHost) = await VoiceRoomAsync(roomId);
+        if (isHost) throw new HubException("You're the host — you're already on stage.");
+        await _voice.RaiseHandAsync(roomId, meId, meName);
+        await BroadcastVoiceAsync(room);
+        return new { ok = true };
+    }
+
+    public async Task<object> LowerHand(string roomId)
+    {
+        var (room, meId, _, _) = await VoiceRoomAsync(roomId);
+        await _voice.LowerHandAsync(roomId, meId);
+        await BroadcastVoiceAsync(room);
+        return new { ok = true };
+    }
+
+    /// <summary>Host lets someone speak. Fails when the stage is full.</summary>
+    public async Task<object> ApproveSpeaker(string roomId, string userId)
+    {
+        var (room, _, _, isHost) = await VoiceRoomAsync(roomId);
+        if (!isHost) throw new HubException("Only the host can bring people on stage.");
+        var s = await _voice.GetOrCreateAsync(roomId);
+        var username = s.Hands.FirstOrDefault(h => h.UserId == userId)?.Username
+            ?? throw new HubException("That person hasn't raised their hand.");
+        if (!await _voice.TryAddSpeakerAsync(roomId, userId, username))
+            throw new HubException($"Stage is full ({s.SpeakerCap} speakers). Remove someone or raise the limit.");
+        await _liveKit.SetCanPublishAsync(ChatVerse.API.Services.Mehfil.VoiceStageService.LiveKitRoom(roomId), userId, true);
+        await _hubCtx.Clients.User(userId).SendAsync("VoiceRoleChanged", new { roomId, speaker = true });
+        await BroadcastVoiceAsync(room);
+        return new { ok = true };
+    }
+
+    /// <summary>Host takes someone off stage, or a speaker steps down.</summary>
+    public async Task<object> RemoveSpeaker(string roomId, string userId)
+    {
+        var (room, meId, _, isHost) = await VoiceRoomAsync(roomId);
+        if (!isHost && userId != meId) throw new HubException("Only the host can remove other speakers.");
+        await _voice.RemoveSpeakerAsync(roomId, userId);
+        // Revoking publish makes LiveKit unpublish their mic right away.
+        await _liveKit.SetCanPublishAsync(ChatVerse.API.Services.Mehfil.VoiceStageService.LiveKitRoom(roomId), userId, false);
+        await _hubCtx.Clients.User(userId).SendAsync("VoiceRoleChanged", new { roomId, speaker = false });
+        await BroadcastVoiceAsync(room);
+        return new { ok = true };
+    }
+
+    /// <summary>Host sets how many people may talk at once (1–40, default 6).</summary>
+    public async Task<object> SetSpeakerCap(string roomId, int cap)
+    {
+        var (room, _, _, isHost) = await VoiceRoomAsync(roomId);
+        if (!isHost) throw new HubException("Only the host can change the speaker limit.");
+        if (cap < 1 || cap > ChatVerse.API.Services.Mehfil.VoiceStageService.MaxCap)
+            throw new HubException($"Speaker limit must be 1–{ChatVerse.API.Services.Mehfil.VoiceStageService.MaxCap}.");
+        await _voice.SetCapAsync(roomId, cap);
+        await BroadcastVoiceAsync(room);
+        return new { ok = true, cap };
     }
 
     // ─── Audience actions ──────────────────────────────────────

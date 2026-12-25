@@ -126,8 +126,17 @@ public sealed class PyaarLiveOrchestrator : BackgroundService
         // so existing testers don't have to re-register. Otherwise
         // fall back to a fresh test-{ts} bucket.
         var todayIst = nowUtc.AddHours(5).AddMinutes(30).Date.ToString("yyyy-MM-dd");
-        var pool = await mongo.GetPendingPyaarRegistrationsAsync(todayIst);
-        var eventDate = pool.Count > 0 ? todayIst : $"test-{nowUtc:yyyy-MM-dd-HH-mm}";
+        // People who tap "I'm in" register for the UPCOMING Saturday, so on
+        // any other day a force-run that only looked at today found an empty
+        // pool and did nothing. Try today (seed-pool) first, then the
+        // upcoming event date the hub registers for.
+        var upcoming = ChatVerse.API.Hubs.PyaarLiveHub.NextSaturdayEightPmIst(nowUtc)
+            .AddHours(5).AddMinutes(30).ToString("yyyy-MM-dd");
+        string eventDate = $"test-{nowUtc:yyyy-MM-dd-HH-mm}";
+        foreach (var candidate in new[] { todayIst, upcoming }.Distinct())
+        {
+            if ((await mongo.GetPendingPyaarRegistrationsAsync(candidate)).Count > 0) { eventDate = candidate; break; }
+        }
         _logger.LogInformation("PYAAR LIVE admin force-formation triggered (eventDate={Date})", eventDate);
         await FormShowAsync(mongo, postgres, eventDate, nowUtc, ct);
     }

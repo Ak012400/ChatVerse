@@ -133,19 +133,20 @@ public class StoryChainHub : Hub
         var queueKey = QueueKey(chain.Id!);
 
         var removed = await Db.SortedSetRemoveAsync(queueKey, meId);
-        if (removed)
+        // The turn-holder was already popped OFF the queue when their turn
+        // began, so `removed` is false for them — check the turn key on
+        // its own. Before, passing your turn did nothing and everyone
+        // behind you waited out the full 10-minute turn.
+        var turnHolder = (string?)await Db.StringGetAsync(TurnKey(chain.Id!));
+        if (turnHolder == meId)
         {
-            // If I was the active turn-holder, vacate so next person gets it.
-            var turnHolder = (string?)await Db.StringGetAsync(TurnKey(chain.Id!));
-            if (turnHolder == meId)
-            {
-                await Db.KeyDeleteAsync(TurnKey(chain.Id!));
-                await TryPromoteNextAsync(chain.Id!);
-            }
-            else
-            {
+            await Db.KeyDeleteAsync(TurnKey(chain.Id!));
+            if (await TryPromoteNextAsync(chain.Id!) is null)
                 await BroadcastQueueUpdateAsync(chain.Id!);
-            }
+        }
+        else if (removed)
+        {
+            await BroadcastQueueUpdateAsync(chain.Id!);
         }
         return await BuildChainStateAsync(chain);
     }

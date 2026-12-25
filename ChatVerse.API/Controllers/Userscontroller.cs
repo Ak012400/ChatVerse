@@ -1,4 +1,5 @@
 using ChatVerse.API.Extensions;
+using ChatVerse.API.Services;
 using ChatVerse.Infrastructure.ExternalServices.Cloudinary;
 using ChatVerse.Infrastructure.Persistence.MongoDB;
 using ChatVerse.Infrastructure.Persistence.PostgreSQL;
@@ -143,6 +144,8 @@ public class UsersController : ControllerBase
 
         if (!string.IsNullOrWhiteSpace(req.Username))
         {
+            if (UsernameRules.Problem(req.Username.Trim()) is { } problem)
+                return BadRequest(ApiResponse.Fail(problem));
             var (ok, error) = await _postgres.UpdateUsernameAsync(meId, req.Username.Trim());
             if (!ok)
             {

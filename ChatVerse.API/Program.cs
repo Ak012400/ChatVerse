@@ -385,6 +385,9 @@ try
     builder.Services.AddScoped<ChatVerse.API.Services.Tokens.IPaymentGateway,
                                ChatVerse.API.Services.Tokens.MockPaymentGateway>();
 
+    // Mehfil Voice Room stage (multi-speaker, host-capped mics).
+    builder.Services.AddSingleton<ChatVerse.API.Services.Mehfil.VoiceStageService>();
+
     var app = builder.Build();
 
     // ── Middleware pipeline ───────────────────────────────────────

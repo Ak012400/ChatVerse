@@ -129,7 +129,8 @@ public class ChatHub : Hub
         var ageVerified = await _userState.GetAgeVerifiedAsync(userGuid);
 
         var room = await _mongo.GetRoomBySlugAsync(roomSlug);
-        if (room == null)
+        // A closed (deleted) room used to stay joinable by slug.
+        if (room == null || !room.IsActive)
         {
             await Clients.Caller.SendAsync("Error", "Room not found");
             return;
@@ -138,6 +139,14 @@ public class ChatHub : Hub
         if (room.Category == "18plus" && !ageVerified)
         {
             await Clients.Caller.SendAsync("Error", "Age verification required for this room");
+            return;
+        }
+
+        // User-created rooms: only the creator and people they approved.
+        var access = await RoomAccess.GetStatusAsync(_mongo, _redis, room, userId, username);
+        if (!RoomAccess.CanEnter(access))
+        {
+            await Clients.Caller.SendAsync("RoomAccessDenied", new { roomSlug, status = access });
             return;
         }
 
@@ -212,6 +221,21 @@ public class ChatHub : Hub
         // Fresh trust score — penalised users can't keep posting just
         // because their JWT is still warm.
         var trustScore = await _userState.GetTrustScoreAsync(userGuid);
+
+        // Posting needs the same right as entering: SendMessage never checked
+        // the room at all, so anyone could post into a private room (or a
+        // closed one) just by knowing its slug.
+        var targetRoom = await _mongo.GetRoomBySlugAsync(roomSlug);
+        if (targetRoom == null || !targetRoom.IsActive)
+        {
+            await Clients.Caller.SendAsync("Error", "Room not found");
+            return;
+        }
+        if (!RoomAccess.CanEnter(await RoomAccess.GetStatusAsync(_mongo, _redis, targetRoom, userId, username)))
+        {
+            await Clients.Caller.SendAsync("RoomAccessDenied", new { roomSlug, status = "none" });
+            return;
+        }
 
         // ── 1. EPHEMERAL IMAGE (VANISH MODE) LOGIC ──
         if (type == "ephemeral_image")
@@ -476,6 +500,13 @@ public class ChatHub : Hub
         // blocked whom.
         if (await _mongo.IsBlockedAsync(recipientId, senderId) ||
             await _mongo.IsBlockedAsync(senderId, recipientId))
+        {
+            await Clients.Caller.SendAsync("Error", "You can't message this user.");
+            return;
+        }
+        // Guests (who can't open DMs), banned users and made-up ids can't
+        // receive — those messages used to be stored and go nowhere.
+        if (!await _postgres.IsActiveRegisteredUserAsync(Guid.Parse(recipientId)))
         {
             await Clients.Caller.SendAsync("Error", "You can't message this user.");
             return;

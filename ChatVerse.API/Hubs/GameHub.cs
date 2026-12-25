@@ -46,19 +46,25 @@ public class GameHub : Hub
     private readonly RedisService _redis;
     private readonly ILogger<GameHub> _logger;
     private readonly ChatVerse.API.Moderation.EventChatModerator _chatModerator;
+    private readonly IHubContext<ChatHub> _chatHub;
+    private readonly ChatVerse.Infrastructure.Persistence.MongoDB.MongoService _mongo;
 
     public GameHub(
         GameSessionRegistry registry,
         GameTickerService ticker,
         RedisService redis,
         ILogger<GameHub> logger,
-        ChatVerse.API.Moderation.EventChatModerator chatModerator)
+        ChatVerse.API.Moderation.EventChatModerator chatModerator,
+        IHubContext<ChatHub> chatHub,
+        ChatVerse.Infrastructure.Persistence.MongoDB.MongoService mongo)
     {
         _registry = registry;
         _ticker = ticker;
         _redis = redis;
         _logger = logger;
         _chatModerator = chatModerator;
+        _chatHub = chatHub;
+        _mongo = mongo;
     }
 
     /// <summary>
@@ -490,6 +496,20 @@ public class GameHub : Hub
             return;
         }
 
+        if (!Guid.TryParse(targetUserId, out _) || targetUserId == fromUserId)
+        {
+            await Clients.Caller.SendAsync("Error", new { message = "Pick someone to invite." });
+            return;
+        }
+        // Blocked in either direction → don't deliver. The host still sees
+        // "Invite sent" so a block isn't revealed.
+        if (await _mongo.IsBlockedAsync(targetUserId, fromUserId)
+            || await _mongo.IsBlockedAsync(fromUserId, targetUserId))
+        {
+            await Clients.Caller.SendAsync("InviteSent", new { inviteId = "", targetUserId });
+            return;
+        }
+
         var snap = await session.GetSnapshotAsync(fromUserId, Context.ConnectionAborted);
         var inviteId = Guid.NewGuid().ToString("N")[..12];
         var token = $"{fromUserId}:{targetUserId}:{slug}";
@@ -506,10 +526,12 @@ public class GameHub : Hub
             FromUsername: fromUsername,
             SentAtUtc: DateTime.UtcNow);
 
-        // Per-user push — only the targeted user sees this. SignalR's
-        // Clients.User(...) routes by the NameIdentifier claim, which
-        // our JwtService already populates with the user UUID.
-        await Clients.User(targetUserId).SendAsync("GameRoomInvite", invite);
+        // Per-user push over the CHAT hub. It used to go over this game
+        // hub, but the game hub is only connected while the user is on a
+        // game page — so an invite to someone browsing anywhere else in
+        // the app was silently dropped. The chat hub is connected app-wide
+        // for every signed-in user. Clients.User routes by the user UUID.
+        await _chatHub.Clients.User(targetUserId).SendAsync("GameRoomInvite", invite);
         await Clients.Caller.SendAsync("InviteSent",
             new { inviteId, targetUserId });
     }

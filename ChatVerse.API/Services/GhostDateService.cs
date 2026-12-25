@@ -154,8 +154,14 @@ public sealed class GhostDateService : BackgroundService
 
         var nowUtc = DateTime.UtcNow;
         var todayIst = nowUtc.AddHours(5).AddMinutes(30).Date.ToString("yyyy-MM-dd");
-        var pool = await mongo.GetPendingRegistrationsAsync(todayIst);
-        var eventDate = pool.Count > 0 ? todayIst : $"test-{nowUtc:yyyy-MM-dd-HH-mm}";
+        // "I'm in" registers for the UPCOMING Thursday — on other days the
+        // old today-only lookup found nobody. Try today, then upcoming.
+        var upcoming = ChatVerse.API.Hubs.GhostDateHub.NextThursdayNinePmIst(nowUtc).ToString("yyyy-MM-dd");
+        string eventDate = $"test-{nowUtc:yyyy-MM-dd-HH-mm}";
+        foreach (var candidate in new[] { todayIst, upcoming }.Distinct())
+        {
+            if ((await mongo.GetPendingRegistrationsAsync(candidate)).Count > 0) { eventDate = candidate; break; }
+        }
         _logger.LogInformation("GhostDate admin force-pairing triggered (eventDate={Date})", eventDate);
         await PairAsync(mongo, postgres, eventDate, nowUtc, ct);
     }

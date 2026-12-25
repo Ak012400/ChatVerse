@@ -45,18 +45,23 @@ public class PyaarLiveHub : Hub
     private readonly IConnectionMultiplexer _redis;
     private readonly IHubContext<PyaarLiveHub> _hubCtx;
     private readonly ILogger<PyaarLiveHub> _logger;
+    private readonly ChatVerse.Infrastructure.Services.LiveKit.LiveKitService _liveKit;
 
     public PyaarLiveHub(
         MongoService mongo,
         IConnectionMultiplexer redis,
         IHubContext<PyaarLiveHub> hubCtx,
-        ILogger<PyaarLiveHub> logger)
+        ILogger<PyaarLiveHub> logger,
+        ChatVerse.Infrastructure.Services.LiveKit.LiveKitService liveKit)
     {
         _mongo = mongo;
         _redis = redis;
         _hubCtx = hubCtx;
         _logger = logger;
+        _liveKit = liveKit;
     }
+
+    private static string CoupleMediaRoom(string showId, string coupleId) => $"pyaar-{showId}-{coupleId}";
 
     // ─── Redis helpers ──────────────────────────────────────────
     // Per-couple spectator presence set + grid-wide spectator presence.
@@ -536,7 +541,7 @@ public class PyaarLiveHub : Hub
         if (couple.EliminatedAt is not null)
             throw new HubException("Eliminated couples can't toggle video.");
 
-        var livekitRoom = active ? $"pyaar:show:{show.Id}:couple:{couple.Id}" : null;
+        var livekitRoom = active ? CoupleMediaRoom(show.Id!, couple.Id!) : null;
         await _mongo.SetPyaarCoupleVideoActiveAsync(couple.Id!, active, livekitRoom);
 
         await _hubCtx.Clients.Group(ShowGroup(show.Id!))
@@ -547,6 +552,35 @@ public class PyaarLiveHub : Hub
                 livekitRoomName = livekitRoom,
             });
         return new { ok = true, videoActive = active, livekitRoomName = livekitRoom };
+    }
+
+    /// <summary>LiveKit credentials for a couple's live audio/video stage.
+    /// The two members of a still-competing couple may publish (mic /
+    /// camera); everyone else in the show only listens and watches.
+    /// Until now the "on air" toggle only flipped a flag and showed a
+    /// placeholder animation — no sound reached anyone.</summary>
+    public async Task<object> GetCoupleMediaToken(string coupleId)
+    {
+        var meId = JwtService.GetUserId(Context.User!).ToString();
+        var username = JwtService.GetUsername(Context.User!);
+        var show = await _mongo.GetActivePyaarShowAsync()
+            ?? throw new HubException("No live show right now.");
+        var couple = await _mongo.GetCoupleByIdAsync(coupleId)
+            ?? throw new HubException("Couple not found.");
+        if (couple.ShowId != show.Id)
+            throw new HubException("That couple isn't in the live show.");
+
+        var isMember = couple.UserAId == meId || couple.UserBId == meId;
+        var canPublish = isMember && couple.EliminatedAt is null;
+        var room = CoupleMediaRoom(show.Id!, couple.Id!);
+        await _liveKit.CreateRoomAsync(room, emptyTimeoutSeconds: 300, maxParticipants: 500);
+        return new
+        {
+            roomName  = room,
+            serverUrl = _liveKit.GetServerUrl(),
+            token     = _liveKit.GenerateToken(room, meId, username, canPublish, canSubscribe: true),
+            canPublish,
+        };
     }
 
     /// <summary>Ambient reaction broadcast. coupleId is optional — null
