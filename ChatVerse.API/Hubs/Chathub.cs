@@ -1285,6 +1285,26 @@ public class ChatHub : Hub
         await Clients.User(targetId).SendAsync("CallAccepted", new { inviteId, roomName });
     }
 
+    /// <summary>The caller gave up before an answer. Burns the invite and
+    /// tells the callee, so the ringing card disappears right away. Before
+    /// this, a cancelled call kept ringing on the other side for up to 60 s
+    /// and answering it dropped them into an empty room.</summary>
+    public async Task CancelCall(string inviteId)
+    {
+        var meId = JwtService.GetUserId(Context.User!).ToString();
+        var stored = await _redis.GetStringAsync($"directcall:invite:{inviteId}");
+        if (stored == null) return; // already answered / declined / expired
+        var parts = stored.Split(':');
+        if (parts.Length != 3 || parts[0] != meId) return; // only the caller can cancel
+        await _redis.DeleteKeyAsync($"directcall:invite:{inviteId}");
+        await Clients.User(parts[1]).SendAsync("CallCancelled", new
+        {
+            inviteId,
+            callerId   = meId,
+            callerName = JwtService.GetUsername(Context.User!),
+        });
+    }
+
     public async Task DeclineCall(string inviteId)
     {
         var declinerId = JwtService.GetUserId(Context.User!).ToString();
